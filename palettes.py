@@ -1,8 +1,8 @@
-"""Palettes de couleurs : espace OKLab/OKLCH, harmonies, préréglages, extraction.
+"""Color palettes: OKLab/OKLCH space, harmonies, presets, extraction.
 
-Toutes les interpolations se font en OKLab, un espace perceptuellement uniforme :
-les dégradés y restent lumineux et réguliers, sans le gris boueux qu'on obtient
-en mélangeant directement des valeurs sRGB.
+All interpolation happens in OKLab, a perceptually uniform space: gradients
+stay bright and even, without the muddy gray you get when mixing sRGB values
+directly.
 """
 
 from __future__ import annotations
@@ -12,10 +12,10 @@ from pathlib import Path
 
 import numpy as np
 
-LUT_SIZE = 4096  # résolution de la table de couleurs précalculée
+LUT_SIZE = 4096  # resolution of the precomputed color table
 
 # --------------------------------------------------------------------------
-# Conversions sRGB <-> OKLab (Björn Ottosson, 2020)
+# sRGB <-> OKLab conversions (Björn Ottosson, 2020)
 # --------------------------------------------------------------------------
 
 _M_RGB_TO_LMS = np.array(
@@ -69,19 +69,19 @@ def srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:
 
 
 def oklab_to_linear(lab: np.ndarray) -> np.ndarray:
-    """(..., 3) OKLab -> (..., 3) sRGB linéaire, non borné (utile pour tester le gamut)."""
+    """(..., 3) OKLab -> (..., 3) linear sRGB, unbounded (useful for gamut tests)."""
     lms_ = np.asarray(lab, dtype=np.float32) @ _M_LAB_TO_LMS.T
     return (lms_**3) @ _M_LMS_TO_RGB.T
 
 
 def oklab_to_srgb(lab: np.ndarray) -> np.ndarray:
-    """(..., 3) OKLab -> (..., 3) sRGB [0,1] (les valeurs hors gamut sont écrêtées)."""
+    """(..., 3) OKLab -> (..., 3) sRGB [0,1] (out-of-gamut values are clipped)."""
     return np.clip(linear_to_srgb(oklab_to_linear(lab)), 0.0, 1.0).astype(np.float32)
 
 
 def oklch_to_srgb(l, c, h_deg) -> np.ndarray:
-    """OKLCH -> sRGB avec cartographie de gamut : la chroma est réduite par
-    dichotomie jusqu'à ce que la couleur soit affichable (teinte et clarté conservées)."""
+    """OKLCH -> sRGB with gamut mapping: chroma is reduced by bisection until
+    the color is displayable (hue and lightness are preserved)."""
     l, c, h = np.broadcast_arrays(*(np.asarray(v, dtype=np.float32) for v in (l, c, h_deg)))
     hr = np.deg2rad(h)
 
@@ -119,19 +119,19 @@ def rgb_to_hex(rgb) -> str:
 
 
 # --------------------------------------------------------------------------
-# Construction de la table de couleurs (LUT)
+# Building the color table (LUT)
 # --------------------------------------------------------------------------
 
 INTERP_MODES = ("spline", "linear", "smooth")
 
 
 def _build_lut(stops_lab: np.ndarray, n: int, interp: str, cyclic: bool) -> np.ndarray:
-    """Interpole les couleurs-clés (en OKLab) sur n échantillons réguliers.
+    """Interpolate the key colors (in OKLab) over n evenly spaced samples.
 
-    - ``linear`` : segments droits (petites cassures visibles sur les clés)
-    - ``smooth`` : lissage smoothstep entre les clés (pause sur chaque clé)
-    - ``spline`` : Catmull-Rom, courbe continue et dérivable, la plus douce
-    ``cyclic`` referme la palette (dernière couleur -> première), pour les dégradés coniques.
+    - ``linear``: straight segments (small visible kinks at the keys)
+    - ``smooth``: smoothstep easing between keys (pauses on each key)
+    - ``spline``: Catmull-Rom, a continuous and differentiable curve, the softest
+    ``cyclic`` closes the palette (last color -> first), for conic gradients.
     """
     k = len(stops_lab)
     if k == 1:
@@ -164,12 +164,12 @@ def _build_lut(stops_lab: np.ndarray, n: int, interp: str, cyclic: bool) -> np.n
 
 
 # --------------------------------------------------------------------------
-# Classe Palette
+# Palette class
 # --------------------------------------------------------------------------
 
 @dataclass(eq=False)
 class Palette:
-    """Suite ordonnée de couleurs-clés sRGB, échantillonnable comme une rampe continue."""
+    """Ordered sequence of sRGB key colors, sampleable as a continuous ramp."""
 
     name: str
     colors: np.ndarray  # (N, 3) float32, sRGB [0,1]
@@ -184,7 +184,7 @@ class Palette:
         return len(self.colors)
 
     def lut(self, interp: str = "spline", cyclic: bool = False) -> np.ndarray:
-        """Table (LUT_SIZE, 3) sRGB, calculée une seule fois par combinaison d'options."""
+        """(LUT_SIZE, 3) sRGB table, computed once per combination of options."""
         key = (interp, cyclic)
         if key not in self._luts:
             lab = srgb_to_oklab(self.colors)
@@ -192,11 +192,11 @@ class Palette:
         return self._luts[key]
 
     def sample(self, t: np.ndarray, *, interp: str = "spline", cyclic: bool = False) -> np.ndarray:
-        """Colorise un champ scalaire t (forme quelconque) -> (..., 3) sRGB.
+        """Color a scalar field t (any shape) -> (..., 3) sRGB.
 
-        Hors mode cyclique, t est borné à [0,1]. En mode cyclique, t est pris
-        modulo 1. Passer par une table précalculée rend l'opération quasi gratuite,
-        même sur 4 millions de pixels.
+        Outside cyclic mode, t is clamped to [0,1]. In cyclic mode, t is taken
+        modulo 1. Going through a precomputed table makes this almost free,
+        even on 4 million pixels.
         """
         lut = self.lut(interp, cyclic)
         t = np.asarray(t, dtype=np.float32)
@@ -222,7 +222,7 @@ class Palette:
 
 
 # --------------------------------------------------------------------------
-# Palettes prédéfinies (ordonnées du plus sombre au plus clair dans la mesure du possible)
+# Preset palettes (ordered from darkest to lightest where possible)
 # --------------------------------------------------------------------------
 
 PRESETS: dict[str, list[str]] = {
@@ -240,17 +240,17 @@ PRESETS: dict[str, list[str]] = {
 
 
 def preset(name: str) -> Palette:
-    """Palette prédéfinie par son nom."""
+    """Preset palette by name."""
     if name not in PRESETS:
         raise KeyError(f"Palette inconnue : {name!r} (choix : {', '.join(PRESETS)})")
     return Palette.from_hex(name, PRESETS[name])
 
 
 # --------------------------------------------------------------------------
-# Palettes harmonieuses générées (OKLCH)
+# Generated harmonious palettes (OKLCH)
 # --------------------------------------------------------------------------
 
-# Décalages de teinte (en degrés) de chaque schéma par rapport à la teinte de base
+# Hue offsets (in degrees) of each scheme relative to the base hue
 SCHEMES: dict[str, list[float]] = {
     "complementary": [0.0, 180.0],
     "analogous": [-30.0, -15.0, 0.0, 15.0, 30.0],
@@ -268,12 +268,12 @@ def harmonious(
     n: int = 5,
     base_hue: float | None = None,
 ) -> Palette:
-    """Génère une palette harmonieuse en OKLCH.
+    """Generate a harmonious palette in OKLCH.
 
-    Les teintes suivent le schéma choisi (roue chromatique), par blocs contigus.
-    La clarté croît régulièrement du sombre au clair, ce qui donne des dégradés
-    lisibles. La chroma diminue aux extrêmes de clarté, comme pour des couleurs
-    naturelles.
+    Hues follow the chosen scheme (color wheel), in contiguous blocks.
+    Lightness increases steadily from dark to light, which makes for readable
+    gradients. Chroma decreases at the lightness extremes, as with natural
+    colors.
     """
     if scheme not in SCHEMES:
         raise KeyError(f"Schéma inconnu : {scheme!r} (choix : {', '.join(SCHEMES)})")
@@ -281,7 +281,7 @@ def harmonious(
     base = float(rng.uniform(0, 360)) if base_hue is None else float(base_hue)
     n = max(n, len(offsets) if scheme != "analogous" else 2)
 
-    # Répartition des teintes du schéma en blocs contigus sur les n couleurs
+    # Spread the scheme's hues in contiguous blocks over the n colors
     blocks = np.array_split(np.arange(n), min(len(offsets), n))
     hues = np.empty(n, dtype=np.float32)
     for off, idx in zip(offsets, blocks):
@@ -298,14 +298,14 @@ def harmonious(
 
 
 # --------------------------------------------------------------------------
-# Extraction depuis une image (k-means en OKLab)
+# Extraction from an image (k-means in OKLab)
 # --------------------------------------------------------------------------
 
 def from_image(path: Path | str, n: int = 5, *, seed: int = 0) -> Palette:
-    """Extrait n couleurs dominantes d'une image par k-means (initialisation k-means++).
+    """Extract n dominant colors from an image with k-means (k-means++ init).
 
-    L'image est réduite à environ 160 px pour que le calcul soit instantané.
-    Les couleurs sont triées par clarté.
+    The image is downscaled to about 160 px so the computation is instant.
+    Colors are sorted by lightness.
     """
     from PIL import Image
 
@@ -318,7 +318,7 @@ def from_image(path: Path | str, n: int = 5, *, seed: int = 0) -> Palette:
     lab = srgb_to_oklab(px)
     rng = np.random.default_rng(seed)
 
-    # Initialisation k-means++ : centres éloignés les uns des autres
+    # k-means++ initialization: centers far from one another
     centers = [lab[rng.integers(len(lab))]]
     for _ in range(1, n):
         d2 = np.min(((lab[:, None, :] - np.array(centers)[None]) ** 2).sum(-1), axis=1)
@@ -327,7 +327,7 @@ def from_image(path: Path | str, n: int = 5, *, seed: int = 0) -> Palette:
         centers.append(lab[pick])
     c = np.array(centers, dtype=np.float32)
 
-    # Itérations de Lloyd, vectorisées sur tous les pixels
+    # Lloyd iterations, vectorized over all pixels
     for _ in range(30):
         labels = np.argmin(((lab[:, None, :] - c[None]) ** 2).sum(-1), axis=1)
         new_c = c.copy()
@@ -339,23 +339,23 @@ def from_image(path: Path | str, n: int = 5, *, seed: int = 0) -> Palette:
             break
         c = new_c
 
-    c = c[np.argsort(c[:, 0])]  # tri par clarté (L)
+    c = c[np.argsort(c[:, 0])]  # sort by lightness (L)
     return Palette(f"image-{path.stem}", oklab_to_srgb(c))
 
 
 # --------------------------------------------------------------------------
-# Résolution d'une spécification de palette venant de la CLI
+# Resolving a palette spec coming from the CLI
 # --------------------------------------------------------------------------
 
 def resolve_palette(spec: str, rng: np.random.Generator) -> Palette:
-    """Transforme une chaîne utilisateur en Palette.
+    """Turn a user string into a Palette.
 
-    Formes acceptées :
-    - ``ocean`` (palette prédéfinie)
-    - ``triadic`` (schéma harmonieux, teinte de base aléatoire)
-    - ``image:photo.jpg`` ou ``image:photo.jpg:7`` (extraction de 7 couleurs)
-    - ``#112233,#445566,#aabbcc`` (liste de couleurs explicites)
-    - ``random`` (prédéfinie ou harmonieuse, au hasard)
+    Accepted forms:
+    - ``ocean`` (preset palette)
+    - ``triadic`` (harmonious scheme, random base hue)
+    - ``image:photo.jpg`` or ``image:photo.jpg:7`` (extract 7 colors)
+    - ``#112233,#445566,#aabbcc`` (explicit list of colors)
+    - ``random`` (preset or harmonious, at random)
     """
     spec = spec.strip()
     if spec in PRESETS:

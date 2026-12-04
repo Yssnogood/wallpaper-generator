@@ -1,7 +1,7 @@
-"""Registre des styles.
+"""Style registry.
 
-Chaque module de style expose une liste ``STYLES`` de ``StyleSpec`` ; on les
-regroupe ici, indexés par leur nom complet (« famille.variante »).
+Each style module exposes a ``STYLES`` list of ``StyleSpec``; they are
+gathered here, indexed by their full name ("family.variant").
 """
 
 from __future__ import annotations
@@ -31,14 +31,14 @@ def get_style(name: str) -> StyleSpec:
 
 
 def resolve_style_name(name: str, rng: np.random.Generator) -> str:
-    """« random » -> n'importe quel style ; « gradient » -> une variante de la famille ;
-    nom complet -> inchangé."""
+    """"random" -> any style; "gradient" -> a variant of that family;
+    full name -> unchanged."""
     if name == "random":
         candidates = list_styles()
     elif name in families():
         candidates = list_styles(name)
     else:
-        get_style(name)  # valide le nom
+        get_style(name)  # validates the name
         return name
     return str(rng.choice(candidates))
 

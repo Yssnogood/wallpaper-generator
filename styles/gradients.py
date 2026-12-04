@@ -1,7 +1,7 @@
-"""Dégradés : linéaire, radial, conique et multi-points (mesh).
+"""Gradients: linear, radial, conic and multi-point (mesh).
 
-Les trois premiers calculent un champ scalaire t ∈ [0,1], colorisé ensuite par
-la palette. Le mesh mélange directement les couleurs en OKLab.
+The first three compute a scalar field t ∈ [0,1], then colored by the
+palette. The mesh blends colors directly in OKLab.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from .base import RenderContext, StyleSpec, rnd
 
 
 def _finish(ctx: RenderContext, t: np.ndarray, p: dict, *, cyclic: bool = False) -> np.ndarray:
-    """Applique l'inversion éventuelle puis colorise le champ t."""
+    """Apply the optional reversal, then color the field t."""
     t = np.broadcast_to(t, (ctx.height, ctx.width))
     if p.get("reverse"):
         t = 1.0 - t
@@ -23,16 +23,16 @@ def _finish(ctx: RenderContext, t: np.ndarray, p: dict, *, cyclic: bool = False)
 
 
 # --------------------------------------------------------------------------
-# Linéaire
+# Linear
 # --------------------------------------------------------------------------
 
 def linear(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Dégradé selon une direction. angle en degrés : 0 = gauche→droite, 90 = haut→bas."""
+    """Gradient along a direction. angle in degrees: 0 = left→right, 90 = top→bottom."""
     x, y = ctx.grid()
     a = np.deg2rad(p["angle"])
     dx, dy = float(np.cos(a)), float(np.sin(a))
     proj = x * dx + y * dy
-    # Normalisation par la projection des quatre coins : t couvre exactement [0,1]
+    # Normalize by the projection of the four corners: t covers exactly [0,1]
     corners = np.array([[-ctx.aspect, -1], [ctx.aspect, -1], [-ctx.aspect, 1], [ctx.aspect, 1]])
     c = corners @ np.array([dx, dy])
     lo, hi = float(c.min()), float(c.max())
@@ -54,10 +54,10 @@ def _linear_params(rng: np.random.Generator) -> dict:
 # --------------------------------------------------------------------------
 
 def radial(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Dégradé depuis un centre, éventuellement elliptique et tourné.
+    """Gradient from a center, optionally elliptical and rotated.
 
-    center : position en fraction d'image ; radius : relatif à la demi-diagonale ;
-    ratio : aplatissement de l'ellipse ; falloff : courbe (exposant) de la transition.
+    center: position as an image fraction; radius: relative to the half-diagonal;
+    ratio: ellipse flattening; falloff: transition curve (exponent).
     """
     x, y = ctx.grid()
     cx, cy = frac_to_coords(*p["center"], ctx.width, ctx.height)
@@ -85,15 +85,15 @@ def _radial_params(rng: np.random.Generator) -> dict:
 
 
 # --------------------------------------------------------------------------
-# Conique
+# Conic
 # --------------------------------------------------------------------------
 
 def conic(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Dégradé angulaire autour d'un centre.
+    """Angular gradient around a center.
 
-    repeats : nombre de tours de palette ; twist : torsion en spirale (proportionnelle
-    à la distance) ; mirror : aller-retour (sinon palette refermée sur elle-même,
-    sans couture dans les deux cas).
+    repeats: number of palette turns; twist: spiral twist (proportional to the
+    distance); mirror: back-and-forth (otherwise the palette is closed on itself;
+    seamless in both cases).
     """
     x, y = ctx.grid()
     cx, cy = frac_to_coords(*p["center"], ctx.width, ctx.height)
@@ -119,17 +119,17 @@ def _conic_params(rng: np.random.Generator) -> dict:
 
 
 # --------------------------------------------------------------------------
-# Multi-points (mesh)
+# Multi-point (mesh)
 # --------------------------------------------------------------------------
 
-_MESH_MAX_DIM = 640  # le mesh est très lisse : on le calcule petit puis on l'agrandit
+_MESH_MAX_DIM = 640  # the mesh is very smooth: render it small, then upscale
 
 
 def _spread_points(rng: np.random.Generator, n: int, aspect: float) -> np.ndarray:
-    """n points répartis sur une grille perturbée (jittered grid) couvrant l'image.
+    """n points spread over a jittered grid covering the image.
 
-    Plus homogène qu'un tirage uniforme : pas de grappes ni de grands vides.
-    Les points peuvent déborder légèrement des bords.
+    More even than a uniform draw: no clusters and no large gaps.
+    Points may slightly overflow the edges.
     """
     gx = max(1, int(np.ceil(np.sqrt(n * aspect))))
     gy = max(1, int(np.ceil(n / gx)))
@@ -138,25 +138,25 @@ def _spread_points(rng: np.random.Generator, n: int, aspect: float) -> np.ndarra
     fx = (cx + rng.uniform(0.0, 1.0, n)) / gx
     fy = (cy + rng.uniform(0.0, 1.0, n)) / gy
     pts = np.stack([fx, fy], axis=1)
-    return (pts - 0.5) * 1.15 + 0.5  # léger débord au-delà des bords
+    return (pts - 0.5) * 1.15 + 0.5  # slight overflow beyond the edges
 
 
 def mesh(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Dégradé libre à partir de n points colorés (façon « mesh gradient »).
+    """Free-form gradient from n colored points ("mesh gradient" style).
 
-    Interpolation de Shepard : chaque pixel est la moyenne des couleurs des points,
-    pondérée par 1 / d^power. Chaque point garde sa couleur pure à son voisinage
-    et les transitions sont continues. power faible (≈2) -> très fondu ;
-    power élevé (≈4+) -> zones plus franches. Le mélange a lieu en OKLab.
+    Shepard interpolation: each pixel is the average of the point colors,
+    weighted by 1 / d^power. Each point keeps its pure color in its
+    neighborhood and transitions are continuous. Low power (≈2) -> very soft;
+    high power (≈4+) -> more distinct areas. Blending happens in OKLab.
     """
     n = int(p["points"])
     rng = ctx.rng
     pts = _spread_points(rng, n, ctx.aspect)
-    # Couleurs bien réparties sur toute la palette, dans un ordre aléatoire
+    # Colors spread over the whole palette, in random order
     ts = (np.arange(n) + rng.uniform(0, 1, n)) / n
     cols = srgb_to_oklab(ctx.palette.sample(rng.permutation(ts), interp=p.get("interp", "spline")))
 
-    # Rendu basse résolution, le résultat étant très lisse
+    # Low-resolution render, since the result is very smooth
     s = min(1.0, _MESH_MAX_DIM / max(ctx.width, ctx.height))
     lw, lh = max(2, round(ctx.width * s)), max(2, round(ctx.height * s))
     x, y = coord_grid(lw, lh)
@@ -166,7 +166,7 @@ def mesh(ctx: RenderContext, p: dict) -> np.ndarray:
     wsum = np.zeros((lh, lw), dtype=np.float32)
     for (fx, fy), col in zip(pts, cols):
         cx, cy = frac_to_coords(float(fx), float(fy), lw, lh)
-        d2 = (x - cx) ** 2 + (y - cy) ** 2 + 1e-5  # ε : pas de division par zéro
+        d2 = (x - cx) ** 2 + (y - cy) ** 2 + 1e-5  # ε: no division by zero
         w = d2**-half_power
         wsum += w
         acc += w[..., None] * col
@@ -186,7 +186,7 @@ def _mesh_params(rng: np.random.Generator) -> dict:
 
 
 # --------------------------------------------------------------------------
-# Déclaration des styles
+# Style declarations
 # --------------------------------------------------------------------------
 
 STYLES = [

@@ -1,6 +1,6 @@
-"""wallgen : générateur procédural de fonds d'écran (CPU, numpy + Pillow).
+"""wallgen: procedural wallpaper generator (CPU, numpy + Pillow).
 
-Exemples :
+Examples:
     python wallgen.py --style gradient.radial --palette ocean --seed 42 --size 2560x1440
     python wallgen.py --style random --count 20
     python wallgen.py --from-json output/xxx.json --size 3840x2160
@@ -36,19 +36,19 @@ from utils import (
     save_output,
 )
 
-# Indices des sous-flux aléatoires dérivés de la seed maître (ne pas réordonner :
-# ce serait casser la reproductibilité des recettes déjà enregistrées).
+# Indices of the random sub-streams derived from the master seed (do not reorder:
+# that would break reproducibility of recipes already saved).
 _S_STYLE, _S_PARAMS, _S_PALETTE, _S_RENDER, _S_POSTFX = range(5)
 _N_STREAMS = 5
 
 
 # --------------------------------------------------------------------------
-# Recette : description complète et sérialisable d'une image
+# Recipe: complete, serializable description of an image
 # --------------------------------------------------------------------------
 
 def parse_overrides(items: list[str]) -> dict:
-    """« clé=valeur » -> dict. La valeur est lue en JSON si possible
-    (nombres, booléens, listes), sinon gardée comme chaîne."""
+    """"key=value" -> dict. The value is parsed as JSON when possible
+    (numbers, booleans, lists), otherwise kept as a string."""
     out = {}
     for item in items:
         if "=" not in item:
@@ -71,14 +71,14 @@ def build_recipe(
     fx: dict | None = None,
     layers_spec: str | None = None,
 ) -> dict:
-    """Fixe tous les choix aléatoires (style, paramètres, palette) dans une recette.
+    """Freeze every random choice (style, parameters, palette) into a recipe.
 
-    fx : post-traitement (voir postfx.DEFAULTS) ; layers_spec : couches du mode
-    combiné au format de la CLI (« style:fusion:opacité,… »).
+    fx: post-processing (see postfx.DEFAULTS); layers_spec: composite-mode layers
+    in the CLI format ("style:blend:opacity,…").
     """
     seeds = child_seeds(seed, _N_STREAMS)
     if layers_spec and style == "random":
-        style = "composite"  # --layers implique le mode combiné
+        style = "composite"  # --layers implies composite mode
     name = resolve_style_name(style, make_rng(seeds[_S_STYLE]))
     spec = get_style(name)
     params_rng = make_rng(seeds[_S_PARAMS])
@@ -105,7 +105,7 @@ def build_recipe(
 
 
 def render_recipe(recipe: dict) -> np.ndarray:
-    """Fonction pure : recette -> image (H, W, 3) float32. Même recette, même image."""
+    """Pure function: recipe -> (H, W, 3) float32 image. Same recipe, same image."""
     w, h = recipe["size"]
     seeds = child_seeds(recipe["seed"], _N_STREAMS)
     ctx = RenderContext(
@@ -124,7 +124,7 @@ def render_recipe(recipe: dict) -> np.ndarray:
 # --------------------------------------------------------------------------
 
 def _fx_from_args(args) -> dict:
-    """Options de post-traitement non nulles passées en ligne de commande."""
+    """Non-zero post-processing options passed on the command line."""
     fx = {}
     if args.grain:
         fx["grain"] = args.grain
@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_catalog()
         return 0
     if args.ui:
-        import ui  # import tardif : la CLI n'a pas besoin de Tkinter
+        import ui  # lazy import: the CLI does not need Tkinter
 
         ui.main()
         return 0
@@ -204,10 +204,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.from_json:
             recipe = load_recipe(args.from_json)
-            if args.size != "auto":  # on peut régénérer la même image à une autre taille
+            if args.size != "auto":  # the same image can be regenerated at another size
                 recipe["size"] = list(parse_size(args.size))
             fx = _fx_from_args(args)
-            if fx:  # les options de post-traitement passées en CLI remplacent celles du JSON
+            if fx:  # post-processing options given on the CLI override the JSON ones
                 recipe["postfx"] = {**recipe.get("postfx", {}), **fx}
             recipes = [recipe]
         else:

@@ -1,9 +1,9 @@
-"""Motifs géométriques : low-poly, hexagones, cercles concentriques, rayures, Truchet.
+"""Geometric patterns: low-poly, hexagons, concentric circles, stripes, Truchet.
 
-Toutes les tailles sont exprimées en fraction de la hauteur de l'image : un même
-jeu de paramètres donne la même composition en aperçu et à pleine résolution.
-Les bords sont anticrénelés analytiquement (couverture sur un pixel), sauf pour
-le low-poly, qui est dessiné en suréchantillonnage 2x puis réduit.
+All sizes are expressed as a fraction of the image height: the same set of
+parameters gives the same composition in the preview and at full resolution.
+Edges are anti-aliased analytically (coverage over one pixel), except for
+low-poly, which is drawn with 2x supersampling and then downscaled.
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ _SQRT3 = float(np.sqrt(3.0))
 
 
 def _direction_field(x, y, aspect: float, angle_deg: float) -> np.ndarray:
-    """Dégradé linéaire [0,1] selon un angle, en coordonnées normalisées : sert
-    à faire varier les couleurs des motifs d'un bord à l'autre de l'image."""
+    """Linear [0,1] gradient along an angle, in normalized coordinates: used to
+    vary pattern colors from one edge of the image to the other."""
     a = np.deg2rad(angle_deg)
     dx, dy = float(np.cos(a)), float(np.sin(a))
     ext = abs(dx) * aspect + abs(dy)
@@ -38,13 +38,13 @@ def _dark_light(palette):
 # --------------------------------------------------------------------------
 
 def lowpoly(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Triangulation d'une grille de sommets perturbée, facettes colorées et éclairées.
+    """Triangulation of a jittered vertex grid, with colored and lit facets.
 
-    Chaque cellule de la grille est coupée en deux triangles selon une diagonale
-    aléatoire. La couleur suit un dégradé directionnel bruité, et un éclairage
-    plat (normales de facettes dont les sommets ont une hauteur aléatoire) donne
-    l'effet « cristal ». Le dessin passe par ImageDraw (une boucle sur les
-    triangles, pas sur les pixels), en suréchantillonnage 2x pour l'anticrénelage.
+    Each grid cell is split into two triangles along a random diagonal. The
+    color follows a noisy directional gradient, and flat shading (normals of
+    facets whose vertices have a random height) gives the "crystal" look.
+    Drawing goes through ImageDraw (a loop over triangles, not pixels), with
+    2x supersampling for anti-aliasing.
     """
     rng = ctx.rng
     ss = 2
@@ -53,7 +53,7 @@ def lowpoly(ctx: RenderContext, p: dict) -> np.ndarray:
     nx = max(1, round(ny * ctx.aspect))
     cw, ch = W / nx, H / ny
 
-    # Sommets de la grille, perturbés (les sommets du bord glissent le long du bord)
+    # Grid vertices, jittered (edge vertices slide along the edge)
     gx, gy = np.meshgrid(np.arange(nx + 1), np.arange(ny + 1))
     jx = rng.uniform(-1, 1, gx.shape) * p["jitter"]
     jy = rng.uniform(-1, 1, gy.shape) * p["jitter"]
@@ -61,9 +61,9 @@ def lowpoly(ctx: RenderContext, p: dict) -> np.ndarray:
     jy[[0, -1], :] = 0.0
     vx = (gx + jx) * cw
     vy = (gy + jy) * ch
-    vz = rng.uniform(0, 1, gx.shape)  # « relief » pour l'éclairage
+    vz = rng.uniform(0, 1, gx.shape)  # "relief" used for lighting
 
-    # Deux triangles par cellule, diagonale tirée au hasard
+    # Two triangles per cell, random diagonal
     i, j = np.meshgrid(np.arange(nx), np.arange(ny))
     i, j = i.ravel(), j.ravel()
     a, b, c, d = (j, i), (j, i + 1), (j + 1, i), (j + 1, i + 1)
@@ -74,9 +74,9 @@ def lowpoly(ctx: RenderContext, p: dict) -> np.ndarray:
 
     t1 = np.where(flip[:, None, None], stack(a, b, c), stack(a, b, d))
     t2 = np.where(flip[:, None, None], stack(b, d, c), stack(a, d, c))
-    tris = np.concatenate([t1, t2])  # (T, 3, 3) : x, y, z
+    tris = np.concatenate([t1, t2])  # (T, 3, 3): x, y, z
 
-    # Couleur : dégradé directionnel au barycentre + variation aléatoire
+    # Color: directional gradient at the centroid + random variation
     cen = tris[:, :, :2].mean(axis=1)
     cxn = (cen[:, 0] / W * 2 - 1) * ctx.aspect
     cyn = cen[:, 1] / H * 2 - 1
@@ -84,7 +84,7 @@ def lowpoly(ctx: RenderContext, p: dict) -> np.ndarray:
     t = np.clip(t + rng.uniform(-1, 1, len(t)) * p["color_jitter"], 0, 1)
     cols = ctx.palette.sample(t)
 
-    # Éclairage plat : normale de chaque facette, lumière venant du haut à gauche
+    # Flat shading: normal of each facet, light coming from the top left
     e1 = tris[:, 1] - tris[:, 0]
     e2 = tris[:, 2] - tris[:, 0]
     e1[:, :2] /= ch
@@ -93,20 +93,20 @@ def lowpoly(ctx: RenderContext, p: dict) -> np.ndarray:
     e2[:, 2] *= p["relief"]
     n = np.cross(e1, e2)
     n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-9
-    n *= np.sign(n[:, 2:3]) + (n[:, 2:3] == 0)  # normales tournées vers le spectateur
+    n *= np.sign(n[:, 2:3]) + (n[:, 2:3] == 0)  # normals facing the viewer
     light = np.array([-0.5, -0.6, 0.62])
     light /= np.linalg.norm(light)
     lam = n @ light
     shade = 1.0 + p["shading"] * (lam - lam.mean()) * 2.0
     cols = np.clip(cols * shade[:, None], 0, 1)
 
-    # Dessin
+    # Drawing
     img = Image.new("RGB", (W, H), tuple(int(v * 255) for v in cols.mean(axis=0)))
     draw = ImageDraw.Draw(img)
     cols8 = (cols * 255 + 0.5).astype(np.uint8)
     for tri, col in zip(tris[:, :, :2].tolist(), map(tuple, cols8.tolist())):
         pts = [tuple(v) for v in tri]
-        draw.polygon(pts, fill=col, outline=col)  # contour = pas d'interstice entre facettes
+        draw.polygon(pts, fill=col, outline=col)  # outline = no gaps between facets
     img = img.resize((ctx.width, ctx.height), Image.BOX)
     return np.asarray(img, dtype=np.float32) / 255.0
 
@@ -123,25 +123,25 @@ def _lowpoly_params(rng):
 
 
 # --------------------------------------------------------------------------
-# Hexagones
+# Hexagons
 # --------------------------------------------------------------------------
 
 def hexagons(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Pavage hexagonal (sommets à plat), calculé par arrondi en coordonnées cubiques.
+    """Hexagonal tiling (flat-top), computed by rounding in cube coordinates.
 
-    size : rayon d'un hexagone (fraction de la hauteur) ; gap : épaisseur des joints
-    (fraction du rayon) ; color_mode : « gradient », « random » ou « rings » (anneaux
-    autour du centre) ; shading : assombrissement vers les bords de chaque cellule.
+    size: hexagon radius (fraction of the height); gap: joint thickness
+    (fraction of the radius); color_mode: "gradient", "random" or "rings" (rings
+    around the center); shading: darkening towards the edges of each cell.
     """
     x, y = ctx.grid()
     x = np.broadcast_to(x, (ctx.height, ctx.width))
     y = np.broadcast_to(y, (ctx.height, ctx.width))
-    R = p["size"] * 2.0  # coordonnées normalisées : la hauteur vaut 2
+    R = p["size"] * 2.0  # normalized coordinates: the height is 2
 
-    # Pixel -> coordonnées axiales fractionnaires
+    # Pixel -> fractional axial coordinates
     q = (2.0 / 3.0) * x / R
     r = (-x / 3.0 + (_SQRT3 / 3.0) * y) / R
-    # Arrondi cubique : on corrige la composante dont l'arrondi a le plus dévié
+    # Cube rounding: fix the component whose rounding deviated the most
     s = -q - r
     rq, rr, rs = np.rint(q), np.rint(r), np.rint(s)
     dq, dr, ds = np.abs(rq - q), np.abs(rr - r), np.abs(rs - s)
@@ -150,14 +150,14 @@ def hexagons(ctx: RenderContext, p: dict) -> np.ndarray:
     rq = np.where(fix_q, -rr - rs, rq)
     rr = np.where(fix_r, -rq - rs, rr)
 
-    # Centre de la cellule et position locale
+    # Cell center and local position
     hcx = R * 1.5 * rq
     hcy = R * _SQRT3 * (rr + rq / 2.0)
     lx, ly = np.abs(x - hcx), np.abs(y - hcy)
-    # « Norme hexagonale » : 1 sur le bord, 0 au centre
+    # "Hexagonal norm": 1 on the edge, 0 at the center
     nh = np.maximum(ly, lx * (_SQRT3 / 2.0) + ly / 2.0) / (R * _SQRT3 / 2.0)
 
-    # Valeur de couleur de chaque cellule
+    # Color value of each cell
     qi, ri = rq.astype(np.int64), rr.astype(np.int64)
     qmin, rmin = int(qi.min()), int(ri.min())
     table = ctx.rng.random((int(qi.max()) - qmin + 1, int(ri.max()) - rmin + 1)).astype(np.float32)
@@ -166,7 +166,7 @@ def hexagons(ctx: RenderContext, p: dict) -> np.ndarray:
     if mode == "random":
         t = rnd_cell
     elif mode == "rings":
-        # Distance hexagonale (en nombre de cellules) à la cellule centrale
+        # Hexagonal distance (in cells) to the central cell
         dist = (np.abs(rq) + np.abs(rr) + np.abs(rq + rr)) / 2.0
         t = np.mod(dist / max(p["ring_period"], 1), 1.0)
         t = 1.0 - np.abs(2.0 * t - 1.0)
@@ -178,11 +178,11 @@ def hexagons(ctx: RenderContext, p: dict) -> np.ndarray:
     if p["shading"] > 0:
         col = col * (1.0 - p["shading"] * nh * nh)[..., None]
 
-    # Joints anticrénelés
+    # Anti-aliased joints
     if p["gap"] > 0:
         dark, light = _dark_light(ctx.palette)
         gap_col = dark if p["gap_color"] == "dark" else light
-        fw = 2.0 / ctx.height / (R * _SQRT3 / 2.0)  # taille d'un pixel en unités de nh
+        fw = 2.0 / ctx.height / (R * _SQRT3 / 2.0)  # size of a pixel in nh units
         cover = aa_coverage(nh - (1.0 - p["gap"]), fw)[..., None]
         col = gap_col + (col - gap_col) * cover
     return col
@@ -202,16 +202,16 @@ def _hex_params(rng):
 
 
 # --------------------------------------------------------------------------
-# Cercles concentriques
+# Concentric circles
 # --------------------------------------------------------------------------
 
 def concentric(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Anneaux autour d'un ou plusieurs centres (le plus proche l'emporte),
-    éventuellement déformés par du bruit.
+    """Rings around one or more centers (the nearest one wins), optionally
+    distorted by noise.
 
-    rings : nombre d'anneaux par demi-hauteur ; mode : « bands » (aplats nets) ou
-    « smooth » (ondulation continue) ; colors : « cycle » (couleurs de la palette
-    tour à tour) ou « ramp » (parcours aller-retour de la palette).
+    rings: number of rings per half-height; mode: "bands" (crisp flat colors) or
+    "smooth" (continuous waves); colors: "cycle" (palette colors in turn) or
+    "ramp" (back-and-forth through the palette).
     """
     x, y = ctx.grid()
     rng = ctx.rng
@@ -229,11 +229,11 @@ def concentric(ctx: RenderContext, p: dict) -> np.ndarray:
 
 
 def _ring_colors(ctx: RenderContext, g: np.ndarray, p: dict) -> np.ndarray:
-    """Colorise un champ de bandes g selon p["mode"] et p["colors"] (partagé avec les rayures)."""
+    """Color a band field g according to p["mode"] and p["colors"] (shared with stripes)."""
     pal = ctx.palette
     n = len(pal)
     if p["mode"] == "smooth":
-        t = 0.5 - 0.5 * np.cos(2 * np.pi * g / 2.0)  # une bande claire, une sombre
+        t = 0.5 - 0.5 * np.cos(2 * np.pi * g / 2.0)  # one light band, one dark
         return pal.sample(t)
     if p["colors"] == "cycle":
         def color_of(k):
@@ -260,16 +260,16 @@ def _concentric_params(rng):
 
 
 # --------------------------------------------------------------------------
-# Rayures
+# Stripes
 # --------------------------------------------------------------------------
 
 def stripes(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Rayures orientées, éventuellement ondulées et déformées par du bruit."""
+    """Oriented stripes, optionally wavy and distorted by noise."""
     x, y = ctx.grid()
     a = np.deg2rad(p["angle"])
     ca, sa = float(np.cos(a)), float(np.sin(a))
-    along = x * ca + y * sa  # axe perpendiculaire aux rayures
-    across = -x * sa + y * ca  # axe le long des rayures
+    along = x * ca + y * sa  # axis perpendicular to the stripes
+    across = -x * sa + y * ca  # axis along the stripes
     count = p["count"]
     g = along * count / 2.0
     if p["wave_amp"] > 0:
@@ -298,12 +298,12 @@ def _stripes_params(rng):
 # --------------------------------------------------------------------------
 
 def truchet(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Pavage de Truchet : chaque tuile reçoit une orientation aléatoire.
+    """Truchet tiling: each tile gets a random orientation.
 
-    variant « arcs » (tuiles de Smith : deux quarts de cercle) ou « diagonal »
-    (une diagonale par tuile, style « 10 PRINT »). Pour les arcs, les régions sont
-    2-colorées : chaque région contient un sommet de la grille et prend la parité
-    de ce sommet. Le résultat est cohérent sur tout le pavage.
+    variant "arcs" (Smith tiles: two quarter circles) or "diagonal" (one
+    diagonal per tile, "10 PRINT" style). For arcs, regions are 2-colored:
+    each region contains a grid vertex and takes that vertex's parity. The
+    result is consistent across the whole tiling.
     """
     x, y = ctx.grid()
     T = p["tile"] * 2.0
@@ -315,9 +315,9 @@ def truchet(ctx: RenderContext, p: dict) -> np.ndarray:
     tyi = np.broadcast_to(ty.astype(np.int64), (ctx.height, ctx.width))
     orient = ctx.rng.integers(0, 2, (int(tyi.max()) + 1, int(txi.max()) + 1))
     o = orient[tyi, txi]
-    fxx = np.where(o == 1, 1.0 - fx, fx)  # on ramène les deux orientations à une seule
+    fxx = np.where(o == 1, 1.0 - fx, fx)  # map both orientations onto a single one
     fy = np.broadcast_to(fy, fxx.shape)
-    px_tile = 2.0 / ctx.height / T  # taille d'un pixel en unités de tuile
+    px_tile = 2.0 / ctx.height / T  # size of a pixel in tile units
 
     pal = ctx.palette
     base = _direction_field(x, y, ctx.aspect, p["angle"])
@@ -330,9 +330,9 @@ def truchet(ctx: RenderContext, p: dict) -> np.ndarray:
         d2 = np.sqrt((1 - fxx) ** 2 + (1 - fy) ** 2)
         line_dist = np.minimum(np.abs(d1 - 0.5), np.abs(d2 - 0.5))
         if p["fill"]:
-            # Parité du sommet « découpé » par les arcs de cette tuile
+            # Parity of the vertex "cut off" by this tile's arcs
             pc = ((txi + tyi + o) & 1).astype(np.float32)
-            inside = aa_coverage(np.minimum(d1, d2) - 0.5, px_tile)  # 1 = dans un quart de disque
+            inside = aa_coverage(np.minimum(d1, d2) - 0.5, px_tile)  # 1 = inside a quarter disk
             val = inside * pc + (1 - inside) * (1 - pc)
             col_a = pal.sample(base * 0.45)
             col_b = pal.sample(0.55 + base * 0.45)
@@ -340,7 +340,7 @@ def truchet(ctx: RenderContext, p: dict) -> np.ndarray:
         else:
             img = np.broadcast_to(dark, fxx.shape + (3,)).copy()
     else:
-        line_dist = np.abs(fxx - fy) / np.sqrt(2.0)  # distance à la diagonale
+        line_dist = np.abs(fxx - fy) / np.sqrt(2.0)  # distance to the diagonal
         img = pal.sample(base * 0.5) if p["fill"] else np.broadcast_to(dark, fxx.shape + (3,)).copy()
 
     if half_w > 0:
@@ -369,7 +369,7 @@ def _truchet_params(rng):
 
 
 # --------------------------------------------------------------------------
-# Déclaration des styles
+# Style declarations
 # --------------------------------------------------------------------------
 
 _BAND_UI = {"mode": ("choice", ["bands", "smooth"]), "colors": ("choice", ["ramp", "cycle"])}

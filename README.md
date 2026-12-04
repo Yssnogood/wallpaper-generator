@@ -1,8 +1,8 @@
 # wallgen
 
-Générateur procédural de fonds d'écran, 100 % local et CPU : uniquement **numpy** et **Pillow**.
-Les images sont aléatoires mais maîtrisables. Une même seed avec les mêmes paramètres donne
-exactement la même image, au bit près.
+Procedural wallpaper generator, 100% local and CPU-only: just **numpy** and **Pillow**.
+Images are random but controllable. The same seed with the same parameters always gives
+exactly the same image, bit for bit.
 
 ## Installation
 
@@ -10,85 +10,87 @@ exactement la même image, au bit près.
 python -m pip install -r requirements.txt
 ```
 
-Python 3.11 ou plus récent. On utilise `python -m pip` plutôt que `pip` : sous Windows, la commande
-`pip` n'est souvent pas dans le PATH (c'est le cas avec le gestionnaire d'installation Python ou
-le Microsoft Store), alors que `python -m pip` marche toujours.
+Requires Python 3.11 or newer. Use `python -m pip` rather than `pip`: on Windows, the `pip`
+command is often not on the PATH (for example with the Python install manager or the
+Microsoft Store), whereas `python -m pip` always works.
 
-## Utilisation rapide
+## Quick start
 
 ```bash
-# Une image précise
+# One specific image
 python wallgen.py --style gradient.radial --palette ocean --seed 42 --size 2560x1440
 
-# 20 images au hasard, à la résolution de l'écran (détectée automatiquement)
+# 20 random images at your screen resolution (detected automatically)
 python wallgen.py --style random --count 20
 
-# Une famille de styles : une variante est tirée au hasard
+# A style family: a variant is picked at random
 python wallgen.py --style gradient --palette triadic --count 5
 
-# Forcer des paramètres
+# Force some parameters
 python wallgen.py --style gradient.conic --param repeats=3 --param twist=0.5 --param mirror=true
 
-# Régénérer une image depuis sa recette, éventuellement à une autre taille
+# Regenerate an image from its recipe, optionally at another size
 python wallgen.py --from-json output/gradient-mesh_neon_s79_2560x1440_pb3bd3d.json --size 3840x2160
 
-# Lister les styles et les palettes
+# List styles and palettes
 python wallgen.py --list
 
-# Mode combiné : couches « style[:fusion[:opacité]] », avec post-traitement
+# Composite mode: "style[:blend[:opacity]]" layers, with post-processing
 python wallgen.py --layers "gradient.mesh,geometric.hexagons:multiply:0.5" --palette sunset --grain 0.03 --vignette 0.35
-python wallgen.py --style composite --count 10      # combinaisons aléatoires
+python wallgen.py --style composite --count 10      # random combinations
 
-# Interface graphique avec aperçu en direct
-python ui.py            # ou : python wallgen.py --ui
+# Graphical interface with live preview
+python ui.py            # or: python wallgen.py --ui
 ```
 
-## Interface graphique
+Each image is written to `output/` (change it with `--out`), together with a `.json` file
+holding the full recipe (seed, size, style, parameters, palette colors). The file name
+contains the style, palette, seed, size and a short hash of the parameters, for example
+`gradient-radial_ocean_s42_2560x1440_p3de695.png`.
 
-`python ui.py` ouvre une fenêtre avec un aperçu en direct de l'image et un panneau de réglages :
+With `--count N`, the seeds used are `seed, seed+1, …, seed+N-1`.
 
-- **Style, palette, seed** : le bouton *Image…* extrait une palette depuis une photo. *Nouvelle*
-  tire une nouvelle seed. Si on coche *Garder les paramètres*, changer de seed ne change que
-  le tirage aléatoire interne (positions, orientations…), pas les réglages.
-- **Paramètres** : un curseur, une case à cocher ou une liste par paramètre du style, générés
-  automatiquement. L'aperçu se recalcule en arrière-plan, sans figer la fenêtre.
-- **Export** : *Exporter PNG* rend l'image à la taille d'export (PNG + JSON dans `output/`).
-  *Copier commande CLI* place dans le presse-papiers la commande qui reproduit exactement
-  l'image. *Ouvrir une recette JSON…* recharge une image déjà générée pour la retoucher.
+## Graphical interface
 
-L'aperçu est fidèle à l'export : toutes les tailles (tuiles, traits, échelles de bruit) sont
-relatives à l'image, et non exprimées en pixels.
+`python ui.py` opens a window with a live preview of the image and a settings panel. The
+interface labels are currently in French; the English meaning is given in parentheses below.
 
-Chaque image est écrite dans `output/` (modifiable avec `--out`), accompagnée d'un `.json`
-qui contient la recette complète (seed, taille, style, paramètres, couleurs de la palette).
-Le nom de fichier contient le style, la palette, la seed, la taille et une empreinte des
-paramètres, par exemple `gradient-radial_ocean_s42_2560x1440_p3de695.png`.
+- **Style, palette, seed**: the *Image…* button extracts a palette from a photo. *Nouvelle*
+  (New) draws a new seed. With *Garder les paramètres* (Keep parameters) checked, changing
+  the seed only changes the internal random draws (positions, orientations…), not your
+  settings.
+- **Parameters**: one slider, checkbox or drop-down per style parameter, generated
+  automatically. The preview is re-rendered in the background without freezing the window.
+- **Export**: *Exporter PNG* (Export PNG) renders the image at the export size (PNG + JSON in
+  `output/`). *Copier commande CLI* (Copy CLI command) puts the command that exactly
+  reproduces the image on the clipboard. *Ouvrir une recette JSON…* (Open a JSON recipe)
+  reloads an image you already generated so you can tweak it.
 
-Avec `--count N`, les seeds utilisées sont `seed, seed+1, …, seed+N-1`.
+The preview matches the export: all sizes (tiles, strokes, noise scales) are relative to the
+image rather than expressed in pixels.
 
 ## Palettes (`--palette`)
 
-| Forme | Exemple | Effet |
+| Form | Example | Effect |
 |---|---|---|
-| Prédéfinie | `sunset`, `ocean`, `forest`, `neon`, `pastel`, `desert`, `aurora`, `ember`, `midnight`, `mono` | Palette fixe nommée |
-| Harmonieuse | `complementary`, `analogous`, `triadic`, `split`, `tetradic`, `monochrome` | Générée en OKLCH à partir d'une teinte de base aléatoire |
-| Image | `image:photo.jpg` ou `image:photo.jpg:7` | Couleurs dominantes extraites par k-means |
-| Explicite | `#ff6b6b,#feca57,#48dbfb` | Couleurs fournies |
-| Aléatoire | `random` (défaut) | Prédéfinie ou harmonieuse |
+| Preset | `sunset`, `ocean`, `forest`, `neon`, `pastel`, `desert`, `aurora`, `ember`, `midnight`, `mono` | Fixed named palette |
+| Harmonious | `complementary`, `analogous`, `triadic`, `split`, `tetradic`, `monochrome` | Generated in OKLCH from a random base hue |
+| Image | `image:photo.jpg` or `image:photo.jpg:7` | Dominant colors extracted with k-means |
+| Explicit | `#ff6b6b,#feca57,#48dbfb` | The colors you give |
+| Random | `random` (default) | Preset or harmonious |
 
-Les dégradés sont interpolés en **OKLab**, un espace perceptuellement uniforme, avec une spline
-Catmull-Rom (`interp=spline`, ou bien `linear` ou `smooth`). Les transitions restent lumineuses,
-sans zone grise.
+Gradients are interpolated in **OKLab**, a perceptually uniform color space, with a
+Catmull-Rom spline (`interp=spline`, or `linear` / `smooth`). Transitions stay bright, with no
+gray zone in the middle.
 
 ## Styles
 
-| Style | Paramètres principaux |
+| Style | Main parameters |
 |---|---|
-| `gradient.linear` | `angle` (°), `repeat` (répétitions en miroir), `reverse`, `interp` |
+| `gradient.linear` | `angle` (°), `repeat` (mirrored repeats), `reverse`, `interp` |
 | `gradient.radial` | `center` [x,y] ∈ [0,1], `radius`, `ratio` (ellipse), `angle`, `falloff`, `repeat`, `reverse` |
-| `gradient.conic` | `center`, `offset` (°), `repeats`, `twist` (spirale), `mirror`, `reverse` |
-| `gradient.mesh` | `points` (nombre de points colorés), `power` (2 = très fondu, 4+ = plus franc) |
-
+| `gradient.conic` | `center`, `offset` (°), `repeats`, `twist` (spiral), `mirror`, `reverse` |
+| `gradient.mesh` | `points` (number of colored points), `power` (2 = very soft, 4+ = more distinct) |
 | `noise.fbm` | `scale`, `octaves`, `lacunarity`, `gain`, `kind` (fbm / ridged / turbulence), `contrast` |
 | `noise.warp` | `scale`, `octaves`, `strength`, `iterations` (1-2), `kind`, `contrast` |
 | `noise.contours` | `levels`, `line_width`, `line_opacity`, `fill` (bands / smooth / none), `line_color`, `warp` |
@@ -100,69 +102,70 @@ sans zone grise.
 | `geometric.stripes` | `angle`, `count`, `wave_amp`, `wave_freq`, `distortion`, `mode`, `colors` |
 | `geometric.truchet` | `tile`, `variant` (arcs / diagonal), `line_width`, `fill`, `line_color` |
 
-Les styles de bruit ont aussi un paramètre `render_scale` : par défaut, le bruit est calculé à
-mi-résolution puis agrandi, ce qui est invisible et environ 4 fois plus rapide. Mets-le à `1.0`
-pour une qualité maximale.
+Noise styles also have a `render_scale` parameter: the noise is computed at a reduced
+resolution and then upscaled, which is invisible on smooth noise and much faster. The default
+is `0.5` (`0.4` for `noise.warp`, `0.35` for noise layers in composite mode). Set it to `1.0`
+for maximum quality.
 
-## Mode combiné (`composite.layers`)
+## Composite mode (`composite.layers`)
 
-On superpose plusieurs couches. Chaque couche est un style complet, avec ses propres paramètres
-et sa propre seed. Ajouter ou retirer une couche ne modifie donc pas les autres.
+Several layers are stacked. Each layer is a full style with its own parameters and its own
+seed, so adding or removing a layer does not change the others.
 
-- **Modes de fusion** : `normal`, `multiply` (assombrit), `screen` (éclaircit), `overlay`
-  (contraste), `soft_light` (contraste doux).
-- **Par couche** : `opacity`, `mask` (`none`, `linear`, `radial` ou `noise` : où la couche
-  apparaît), `mask_angle`, `mask_invert`, `reverse_palette` (palette inversée, pour le contraste).
-- **En CLI** : `--layers "fond,couche:fusion:opacité,…"`. Un nom de famille (`noise`,
-  `geometric`…) tire une variante au hasard. Sans `--layers`, `--style composite` tire un fond
-  et une ou deux couches de dessus.
-- **Dans l'interface** : éditeur de couches. On peut changer le style d'une couche, tirer de
-  nouveaux paramètres (↻), réordonner (↑ ↓), supprimer (✕), ajouter une couche, et déplier les
-  paramètres de chaque couche.
+- **Blend modes**: `normal`, `multiply` (darkens), `screen` (lightens), `overlay` (contrast),
+  `soft_light` (gentle contrast).
+- **Per layer**: `opacity`, `mask` (`none`, `linear`, `radial` or `noise`: where the layer
+  shows), `mask_angle`, `mask_invert`, `reverse_palette` (reversed palette, for contrast).
+- **CLI**: `--layers "background,layer:blend:opacity,…"`. A family name (`noise`,
+  `geometric`…) picks a random variant. Without `--layers`, `--style composite` picks a
+  background and one or two top layers.
+- **UI**: a layer editor. You can change a layer's style, draw new parameters (↻), reorder
+  (↑ ↓), delete (✕), add a layer, and expand each layer's parameters.
 
-Pour une composition, *Copier commande CLI* enregistre la recette JSON et copie la commande
-`--from-json` correspondante, plus lisible qu'une ligne de paramètres imbriqués.
+For a composition, *Copier commande CLI* saves the JSON recipe and copies the matching
+`--from-json` command, which is easier to read than a line of nested parameters.
 
-## Post-traitement
+## Post-processing
 
-| Option CLI | Effet |
+| CLI option | Effect |
 |---|---|
-| `--blur 2` | Flou gaussien doux. Le rayon est en millièmes de la hauteur, il est donc identique en aperçu et à l'export |
-| `--vignette 0.35` | Assombrissement des bords, de forme elliptique (il suit le ratio de l'image) |
-| `--grain 0.03` | Grain photographique, plus marqué dans les tons moyens. Ajouter `--grain-color` pour un grain coloré |
+| `--blur 2` | Soft Gaussian blur. The radius is in thousandths of the image height, so it looks the same in the preview and the export |
+| `--vignette 0.35` | Darkens the edges, with an elliptical shape that follows the image ratio |
+| `--grain 0.03` | Film grain, stronger in the midtones. Add `--grain-color` for colored grain |
 
-Ces réglages sont enregistrés dans le JSON (clé `postfx`). Avec `--from-json`, les options
-passées en ligne de commande remplacent celles de la recette. Le grain est un effet au pixel :
-il paraît plus fort dans l'aperçu réduit qu'à l'export.
+These settings are saved in the JSON (`postfx` key). With `--from-json`, options passed on the
+command line override those of the recipe. Grain is a per-pixel effect, so it looks stronger
+in the downscaled preview than in the export.
 
 ## Architecture
 
 ```
-wallgen.py        CLI : recette (tous les choix aléatoires figés) -> rendu -> PNG + JSON
-palettes.py       OKLab/OKLCH, palettes prédéfinies, harmonies, extraction depuis une image
-utils.py          grilles de coordonnées, seeds dérivées, taille d'écran, E/S
+wallgen.py        CLI: recipe (all random choices frozen) -> render -> PNG + JSON
+palettes.py       OKLab/OKLCH, preset palettes, harmonies, extraction from an image
+utils.py          coordinate grids, derived seeds, screen size, I/O
 styles/
   base.py         RenderContext, StyleSpec
-  __init__.py     registre des styles
-  gradients.py    linéaire, radial, conique, mesh
-  noise.py        Perlin vectorisé maison, fBm, domain warping + 5 styles
-  geometric.py    low-poly, hexagones, cercles, rayures, Truchet
-  composite.py    couches, modes de fusion, masques
-postfx.py         flou (3 boîtes par sommes cumulées), vignette, grain
-ui.py             interface Tkinter (aperçu en direct, curseurs générés depuis StyleSpec.ui)
+  __init__.py     style registry
+  gradients.py    linear, radial, conic, mesh
+  noise.py        hand-written vectorized Perlin, fBm, domain warping + 5 styles
+  geometric.py    low-poly, hexagons, circles, stripes, Truchet
+  composite.py    layers, blend modes, masks
+postfx.py         blur (3 box blurs via cumulative sums), vignette, grain
+ui.py             Tkinter UI (live preview, sliders generated from StyleSpec.ui)
 ```
 
-- **Format interne** : `ndarray (H, W, 3) float32` en sRGB [0,1]. Le passage en uint8 n'a lieu
-  qu'à l'export, avec un léger tramage qui supprime les bandes dans les dégradés.
-- **Reproductibilité** : la seed maître est dérivée en sous-flux indépendants (choix du style,
-  paramètres, palette, rendu). Forcer un paramètre ne change donc pas les autres tirages.
-- **Performances** : tout est vectorisé, sans boucle par pixel. Le low-poly boucle sur les
-  triangles et non sur les pixels. Temps de rendu en 2560x1440 : 0,2 à 1 s pour les dégradés
-  et les motifs, 1 à 2,5 s pour le bruit (le domain warping est le plus coûteux), 1 à 4 s pour
-  le mode combiné avec post-traitement. Le pire cas mesuré (domain warping + 2 couches + flou,
-  vignette et grain) a une médiane de 3,7 à 4 s. L'écriture du PNG prend environ 0,6 s de plus.
-- **Flou** : Pillow ne sait pas flouter une image en flottants. On enchaîne donc 3 flous
-  « boîte » calculés par sommes cumulées, ce qui approche une gaussienne avec un coût
-  indépendant du rayon. Au-delà de 2 px, le flou est calculé à mi-résolution.
-- **Anticrénelage** : les bords nets (bandes, joints, traits, arcs) sont adoucis
-  analytiquement sur un pixel, à partir d'une distance signée ou du gradient du champ.
+- **Internal format**: `ndarray (H, W, 3) float32` in sRGB [0,1]. Conversion to uint8 only
+  happens on export, with light dithering that removes banding in gradients.
+- **Reproducibility**: the master seed is split into independent sub-streams (style choice,
+  parameters, palette, rendering, post-processing). Forcing one parameter therefore does not
+  change the other random draws.
+- **Performance**: everything is vectorized, with no per-pixel loop; low-poly loops over
+  triangles, not pixels. Render times at 2560x1440: 0.2 to 1 s for gradients and patterns,
+  1 to 2.5 s for noise (domain warping is the most expensive), 1 to 4 s for composite mode
+  with post-processing. The worst case measured (domain warping + 2 layers + blur, vignette
+  and grain) has a median of 3.7 to 4 s. Writing the PNG takes about 0.6 s more.
+- **Blur**: Pillow cannot blur a floating-point image, so we chain 3 box blurs computed with
+  cumulative sums. This approximates a Gaussian at a cost independent of the radius. Above
+  2 px, the blur is computed at half resolution.
+- **Anti-aliasing**: hard edges (bands, joints, strokes, arcs) are smoothed analytically over
+  one pixel, from a signed distance or from the field's gradient.

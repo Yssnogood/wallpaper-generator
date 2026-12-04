@@ -1,16 +1,16 @@
-"""Mode combiné : superposition de couches (n'importe quels styles) avec modes de fusion.
+"""Composite mode: stacking layers (any styles) with blend modes.
 
-Une couche est un dict sérialisable :
+A layer is a serializable dict:
     {
-      "style": "geometric.hexagons",   # style de la couche
-      "params": {...},                 # ses paramètres
-      "blend": "multiply",             # mode de fusion (ignoré pour la 1re couche)
+      "style": "geometric.hexagons",   # layer style
+      "params": {...},                 # its parameters
+      "blend": "multiply",             # blend mode (ignored for the first layer)
       "opacity": 0.6,                  # 0..1
-      "mask": "none",                  # none | linear | radial | noise : où la couche apparaît
-      "mask_angle": 90.0,              # orientation du masque linéaire
+      "mask": "none",                  # none | linear | radial | noise: where the layer shows
+      "mask_angle": 90.0,              # orientation of the linear mask
       "mask_invert": false,
-      "reverse_palette": false,        # palette inversée pour cette couche (contraste)
-      "seed": 12345                    # seed propre : ajouter/retirer une couche ne change pas les autres
+      "reverse_palette": false,        # reversed palette for this layer (contrast)
+      "seed": 12345                    # own seed: adding/removing a layer leaves the others unchanged
     }
 """
 
@@ -24,16 +24,16 @@ from utils import coord_grid
 from . import geometric, gradients, noise
 from .base import RenderContext, StyleSpec, rnd
 
-# Styles utilisables comme couches (tous sauf le mode combiné lui-même)
+# Styles usable as layers (all except composite mode itself)
 LAYER_STYLES: dict[str, StyleSpec] = {
     s.name: s for mod in (gradients, noise, geometric) for s in mod.STYLES
 }
 MASKS = ["none", "linear", "radial", "noise"]
-_LAYER_RENDER_SCALE = 0.35  # résolution de calcul par défaut des couches de bruit
+_LAYER_RENDER_SCALE = 0.35  # default working resolution of noise layers
 
 
 # --------------------------------------------------------------------------
-# Modes de fusion : a = image de dessous, b = couche du dessus (sRGB [0,1])
+# Blend modes: a = image below, b = layer on top (sRGB [0,1])
 # --------------------------------------------------------------------------
 
 def _normal(a, b):
@@ -53,7 +53,7 @@ def _overlay(a, b):
 
 
 def _soft_light(a, b):
-    # Formule « pegtop » : continue, sans la cassure de la version Photoshop
+    # "Pegtop" formula: continuous, without the kink of the Photoshop version
     return (1.0 - 2.0 * b) * a * a + 2.0 * b * a
 
 
@@ -68,15 +68,15 @@ BLEND_MODES = {
 
 def blend(base: np.ndarray, layer: np.ndarray, mode: str, opacity: float,
           mask: np.ndarray | None = None) -> np.ndarray:
-    """Fusionne layer sur base : base + (f(base, layer) − base) · opacité · masque.
+    """Blend layer over base: base + (f(base, layer) − base) · opacity · mask.
 
-    Calcul en place sur le résultat de f : on évite plusieurs tableaux temporaires
-    de la taille de l'image (gain sensible en 2560x1440).
+    Computed in place on the result of f: avoids several image-sized temporary
+    arrays (a noticeable gain at 2560x1440).
     """
     if mode not in BLEND_MODES:
         raise ValueError(f"Mode de fusion inconnu : {mode!r} (choix : {', '.join(BLEND_MODES)})")
     mixed = BLEND_MODES[mode](base, layer)
-    if mixed is layer:  # mode « normal » : ne pas modifier le tableau de l'appelant
+    if mixed is layer:  # "normal" mode: do not modify the caller's array
         mixed = layer.copy()
     mixed -= base
     if mask is not None:
@@ -88,12 +88,12 @@ def blend(base: np.ndarray, layer: np.ndarray, mode: str, opacity: float,
 
 
 # --------------------------------------------------------------------------
-# Masques
+# Masks
 # --------------------------------------------------------------------------
 
 def make_mask(kind: str, w: int, h: int, rng: np.random.Generator, angle: float = 90.0,
               invert: bool = False) -> np.ndarray | None:
-    """Masque (H, W) dans [0,1] qui module la présence d'une couche."""
+    """(H, W) mask in [0,1] that modulates where a layer shows."""
     if kind == "none":
         return None
     x, y = coord_grid(w, h)
@@ -113,11 +113,11 @@ def make_mask(kind: str, w: int, h: int, rng: np.random.Generator, angle: float 
 
 
 # --------------------------------------------------------------------------
-# Rendu
+# Rendering
 # --------------------------------------------------------------------------
 
 def render_layer(ctx: RenderContext, layer: dict) -> np.ndarray:
-    """Rend une couche seule, avec sa propre seed et éventuellement sa palette inversée."""
+    """Render a single layer, with its own seed and optionally a reversed palette."""
     spec = LAYER_STYLES[layer["style"]]
     pal = ctx.palette.reversed() if layer.get("reverse_palette") else ctx.palette
     sub = RenderContext(ctx.width, ctx.height, np.random.default_rng(int(layer["seed"])), pal)
@@ -142,17 +142,17 @@ def render_composite(ctx: RenderContext, p: dict) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------
-# Construction de couches
+# Building layers
 # --------------------------------------------------------------------------
 
 def new_layer(style: str, rng: np.random.Generator, *, blend_mode: str = "normal",
               opacity: float = 1.0, randomize: bool = True) -> dict:
-    """Crée une couche du style donné, avec des paramètres aléatoires (ou par défaut)."""
+    """Create a layer of the given style, with random (or default) parameters."""
     spec = LAYER_STYLES[style]
     params = {**spec.defaults, **(spec.random_params(rng) if randomize else {})}
     if "render_scale" in params:
-        # Plusieurs couches s'additionnent : le bruit est calculé un peu plus petit
-        # pour tenir le budget de temps (réglable ensuite, comme tout paramètre).
+        # Several layers add up: noise is computed slightly smaller to stay within
+        # the time budget (adjustable afterwards, like any parameter).
         params["render_scale"] = min(params["render_scale"], _LAYER_RENDER_SCALE)
     return {
         "style": style,
@@ -175,8 +175,8 @@ def _family(name: str) -> list[str]:
     return sorted(n for n in LAYER_STYLES if n.split(".")[0] == name)
 
 
-# Couches de fond : plutôt continues ; couches de dessus : plutôt structurées.
-# noise.warp (le plus coûteux) n'est autorisé qu'en fond pour tenir le budget de temps.
+# Background layers: rather continuous; top layers: rather structured.
+# noise.warp (the most expensive) is only allowed as background, to stay within the time budget.
 _BASES = _family("gradient") + ["noise.fbm", "noise.warp", "noise.clouds", "noise.marble"]
 _TOPS = _family("geometric") + ["noise.contours", "noise.fbm", "noise.marble", "gradient.radial",
                                 "gradient.linear"]
@@ -185,7 +185,7 @@ _TOP_BLEND_P = [0.25, 0.2, 0.25, 0.2, 0.1]
 
 
 def _composite_params(rng: np.random.Generator) -> dict:
-    """Recette aléatoire : un fond + 1 ou 2 couches de dessus, avec au plus une couche de bruit."""
+    """Random recipe: one background + 1 or 2 top layers, with at most one noise layer."""
     layers = [new_layer(_pick(rng, _BASES), rng)]
     used_noise = layers[0]["style"].startswith("noise.")
     for _ in range(int(rng.choice([1, 1, 2]))):
@@ -205,10 +205,10 @@ def _composite_params(rng: np.random.Generator) -> dict:
 
 
 def layers_from_spec(spec: str, rng: np.random.Generator) -> list[dict]:
-    """Construit des couches depuis une chaîne de la CLI.
+    """Build layers from a CLI string.
 
-    Format : « style[:fusion[:opacité]] » séparés par des virgules. Le style peut
-    être une famille (tirage au hasard). Exemple :
+    Format: "style[:blend[:opacity]]" separated by commas. The style may be a
+    family (random pick). Example:
         gradient.mesh,geometric.hexagons:multiply:0.5,noise:screen:0.3
     """
     layers = []

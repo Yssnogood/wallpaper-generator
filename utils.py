@@ -1,8 +1,8 @@
-"""Utilitaires communs : grilles de coordonnées, seeds, résolution d'écran, E/S.
+"""Shared helpers: coordinate grids, seeds, screen resolution, I/O.
 
-Convention d'image dans tout le projet : ``np.ndarray`` de forme (H, W, 3),
-dtype float32, valeurs sRGB dans [0, 1]. La conversion en uint8 n'a lieu
-qu'à l'export (``to_uint8``).
+Image convention across the project: ``np.ndarray`` of shape (H, W, 3),
+dtype float32, sRGB values in [0, 1]. Conversion to uint8 only happens
+on export (``to_uint8``).
 """
 
 from __future__ import annotations
@@ -21,16 +21,16 @@ RECIPE_VERSION = 1
 
 
 # --------------------------------------------------------------------------
-# Coordonnées
+# Coordinates
 # --------------------------------------------------------------------------
 
 def coord_grid(w: int, h: int, *, centered: bool = True) -> tuple[np.ndarray, np.ndarray]:
-    """Retourne des coordonnées normalisées (x, y) au centre de chaque pixel.
+    """Return normalized (x, y) coordinates at the center of each pixel.
 
-    Le ratio d'aspect est conservé : y couvre [-1, 1] et x couvre
-    [-w/h, w/h] (si ``centered``), ce qui évite toute déformation des formes.
-    Les tableaux sont « creux » : x a la forme (1, W) et y la forme (H, 1).
-    Ils se combinent par broadcasting en (H, W) sans allouer deux grilles pleines.
+    The aspect ratio is preserved: y spans [-1, 1] and x spans
+    [-w/h, w/h] (when ``centered``), so shapes are never distorted.
+    The arrays are "sparse": x has shape (1, W) and y has shape (H, 1).
+    They broadcast to (H, W) without allocating two full grids.
     """
     aspect = w / h
     xs = (np.arange(w, dtype=np.float32) + 0.5) / w
@@ -44,17 +44,17 @@ def coord_grid(w: int, h: int, *, centered: bool = True) -> tuple[np.ndarray, np
 
 
 def frac_to_coords(fx: float, fy: float, w: int, h: int) -> tuple[float, float]:
-    """Convertit une position en fraction d'image ([0,1]², origine en haut à gauche)
-    vers le repère centré de ``coord_grid``."""
+    """Convert a position given as an image fraction ([0,1]², origin top-left)
+    to the centered frame used by ``coord_grid``."""
     aspect = w / h
     return (fx * 2.0 - 1.0) * aspect, fy * 2.0 - 1.0
 
 
 def pixel_width(g: np.ndarray) -> np.ndarray:
-    """Variation de g d'un pixel au suivant (≈ |∇g| en pixels), équivalent de fwidth() en GLSL.
+    """Change of g from one pixel to the next (≈ |∇g| in pixels), like GLSL's fwidth().
 
-    Sert à anticréneler : une transition étalée sur ``pixel_width`` a toujours la
-    largeur d'environ un pixel, quelle que soit la résolution.
+    Used for anti-aliasing: a transition spread over ``pixel_width`` is always
+    about one pixel wide, whatever the resolution.
     """
     gx = np.empty_like(g)
     gy = np.empty_like(g)
@@ -66,17 +66,17 @@ def pixel_width(g: np.ndarray) -> np.ndarray:
 
 
 def aa_coverage(signed_dist: np.ndarray, fw) -> np.ndarray:
-    """Couverture anticrénelée d'une forme : 1 à l'intérieur (distance < 0),
-    0 à l'extérieur, transition linéaire sur un pixel (fw = taille d'un pixel)."""
+    """Anti-aliased coverage of a shape: 1 inside (distance < 0), 0 outside,
+    with a linear transition over one pixel (fw = size of a pixel)."""
     return np.clip(0.5 - signed_dist / fw, 0.0, 1.0)
 
 
 def banded(g: np.ndarray, color_of, fw: np.ndarray | None = None) -> np.ndarray:
-    """Colorise un champ g en bandes franches (bande k = [k, k+1[), anticrénelées.
+    """Color a field g as hard-edged bands (band k = [k, k+1)), anti-aliased.
 
-    color_of(k: ndarray d'entiers) -> (..., 3) couleur de chaque bande.
-    Près d'une frontière, on mélange la couleur de la bande avec celle de la
-    suivante, sur une largeur d'un pixel : bords nets mais sans escalier.
+    color_of(k: integer ndarray) -> (..., 3) color of each band.
+    Near a boundary, the band color is blended with the next band's color over
+    one pixel: crisp edges without staircase artifacts.
     """
     if fw is None:
         fw = pixel_width(g)
@@ -90,7 +90,7 @@ def banded(g: np.ndarray, color_of, fw: np.ndarray | None = None) -> np.ndarray:
 
 
 def mirror_repeat(t: np.ndarray, n: float) -> np.ndarray:
-    """Répète un champ t ∈ [0,1] n fois en miroir (0→1→0→…) : aucune couture visible."""
+    """Repeat a field t ∈ [0,1] n times, mirrored (0→1→0→…): no visible seam."""
     if n == 1:
         return t
     u = np.mod(t * n, 2.0)
@@ -98,30 +98,30 @@ def mirror_repeat(t: np.ndarray, n: float) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------
-# Aléatoire reproductible
+# Reproducible randomness
 # --------------------------------------------------------------------------
 
 def make_rng(seed: int) -> np.random.Generator:
-    """Générateur numpy déterministe."""
+    """Deterministic numpy generator."""
     return np.random.default_rng(seed)
 
 
 def child_seeds(seed: int, n: int) -> list[int]:
-    """Dérive n seeds indépendantes d'une seed maître.
+    """Derive n independent seeds from a master seed.
 
-    Chaque sous-système (choix du style, paramètres, palette, rendu, post-fx)
-    a son propre flux : modifier un paramètre ne décale pas les tirages des autres.
+    Each subsystem (style choice, parameters, palette, rendering, post-fx)
+    gets its own stream: changing one parameter does not shift the others' draws.
     """
     children = np.random.SeedSequence(seed).spawn(n)
     return [int(c.generate_state(1, dtype=np.uint32)[0]) for c in children]
 
 
 # --------------------------------------------------------------------------
-# Résolution
+# Resolution
 # --------------------------------------------------------------------------
 
 def parse_size(s: str) -> tuple[int, int]:
-    """Analyse une chaîne « LARGEURxHAUTEUR » (ex. « 2560x1440 »)."""
+    """Parse a "WIDTHxHEIGHT" string (e.g. "2560x1440")."""
     m = re.fullmatch(r"\s*(\d+)\s*[xX×]\s*(\d+)\s*", s)
     if not m:
         raise ValueError(f"Taille invalide : {s!r} (attendu par ex. 2560x1440)")
@@ -132,8 +132,8 @@ def parse_size(s: str) -> tuple[int, int]:
 
 
 def detect_screen_size() -> tuple[int, int] | None:
-    """Tente de détecter la résolution de l'écran principal, sinon renvoie None."""
-    # Windows : API native, en se déclarant « DPI aware » pour obtenir les vrais pixels
+    """Try to detect the primary screen resolution; return None on failure."""
+    # Windows: native API, declaring the process DPI-aware to get real pixels
     if sys.platform == "win32":
         try:
             import ctypes
@@ -148,7 +148,7 @@ def detect_screen_size() -> tuple[int, int] | None:
                 return int(w), int(h)
         except Exception:
             pass
-    # Repli multiplateforme : tkinter (présent dans la bibliothèque standard)
+    # Cross-platform fallback: tkinter (part of the standard library)
     try:
         import tkinter
 
@@ -164,11 +164,11 @@ def detect_screen_size() -> tuple[int, int] | None:
 
 
 # --------------------------------------------------------------------------
-# Redimensionnement et conversion
+# Resizing and conversion
 # --------------------------------------------------------------------------
 
 def resize_field(a: np.ndarray, w: int, h: int, *, resample=Image.BICUBIC) -> np.ndarray:
-    """Redimensionne un champ float (H, W) ou une image (H, W, C) via Pillow (mode « F »)."""
+    """Resize a float field (H, W) or an image (H, W, C) with Pillow ("F" mode)."""
     a = np.asarray(a, dtype=np.float32)
     if a.ndim == 2:
         return np.asarray(Image.fromarray(a).resize((w, h), resample), dtype=np.float32)
@@ -180,10 +180,10 @@ def resize_field(a: np.ndarray, w: int, h: int, *, resample=Image.BICUBIC) -> np
 
 
 def to_uint8(img: np.ndarray, *, dither: bool = True) -> np.ndarray:
-    """Convertit une image float [0,1] en uint8.
+    """Convert a float [0,1] image to uint8.
 
-    Le tramage (dither) triangulaire de ±1 niveau supprime les bandes visibles
-    dans les dégradés lents. Il utilise une seed fixe, donc reste déterministe.
+    Triangular ±1-level dithering removes visible banding in slow gradients.
+    It uses a fixed seed, so it stays deterministic.
     """
     x = np.clip(img, 0.0, 1.0) * 255.0
     if dither:
@@ -193,7 +193,7 @@ def to_uint8(img: np.ndarray, *, dither: bool = True) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------
-# Sauvegarde / chargement
+# Saving / loading
 # --------------------------------------------------------------------------
 
 def _slug(s: str) -> str:
@@ -201,11 +201,11 @@ def _slug(s: str) -> str:
 
 
 def build_filename(recipe: dict) -> str:
-    """Nom de fichier lisible : style, palette, seed, taille, plus une empreinte des paramètres.
+    """Readable file name: style, palette, seed, size, plus a hash of the parameters.
 
-    Exemple : ``gradient-radial_ocean_s42_2560x1440_p3fa9c1``.
-    L'empreinte (6 caractères) distingue deux images de même seed mais aux
-    paramètres différents. Le détail complet est dans le JSON associé.
+    Example: ``gradient-radial_ocean_s42_2560x1440_p3fa9c1``.
+    The 6-character hash tells apart two images with the same seed but
+    different parameters. The full details are in the matching JSON.
     """
     w, h = recipe["size"]
     blob = json.dumps(recipe["params"], sort_keys=True).encode()
@@ -215,7 +215,7 @@ def build_filename(recipe: dict) -> str:
 
 
 def save_output(img: np.ndarray, recipe: dict, out_dir: Path) -> Path:
-    """Écrit l'image PNG et sa recette JSON côte à côte. Renvoie le chemin du PNG."""
+    """Write the PNG image and its JSON recipe side by side. Return the PNG path."""
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = build_filename(recipe)
     png = out_dir / f"{stem}.png"
@@ -227,7 +227,7 @@ def save_output(img: np.ndarray, recipe: dict, out_dir: Path) -> Path:
 
 
 def load_recipe(path: Path) -> dict:
-    """Charge une recette JSON produite par ``save_output``."""
+    """Load a JSON recipe written by ``save_output``."""
     recipe = json.loads(Path(path).read_text(encoding="utf-8"))
     for key in ("seed", "size", "style", "params", "palette"):
         if key not in recipe:

@@ -1,10 +1,10 @@
-"""Post-traitements : flou doux, vignette, grain.
+"""Post-processing: soft blur, vignette, grain.
 
-Tous travaillent sur l'image float (H, W, 3) dans [0,1] et sont vectorisés.
-Ordre d'application : flou -> vignette -> grain (le grain doit rester net).
+All effects work on the float (H, W, 3) image in [0,1] and are vectorized.
+Order of application: blur -> vignette -> grain (grain must stay sharp).
 
-Les intensités sont indépendantes de la résolution, sauf le grain : c'est un
-effet au pixel par nature, donc plus visible en aperçu réduit qu'à l'export.
+Strengths are resolution-independent, except grain: it is a per-pixel effect
+by nature, so it looks stronger in a downscaled preview than in the export.
 """
 
 from __future__ import annotations
@@ -15,28 +15,28 @@ from PIL import Image
 
 from utils import coord_grid, resize_field
 
-# Valeurs par défaut (0 = effet désactivé)
+# Default values (0 = effect disabled)
 DEFAULTS = {
-    "blur": 0.0,  # rayon (écart-type) en millièmes de la hauteur de l'image
-    "vignette": 0.0,  # assombrissement maximal dans les coins, 0..1
-    "vignette_radius": 0.75,  # distance (0 = centre, 1 = coin) où la vignette commence
-    "vignette_softness": 0.45,  # largeur de la transition
-    "grain": 0.0,  # écart-type du bruit, en fraction de la pleine échelle (0.03 = léger)
-    "grain_mono": True,  # grain monochrome (luminance) ou coloré
+    "blur": 0.0,  # radius (standard deviation) in thousandths of the image height
+    "vignette": 0.0,  # maximum darkening in the corners, 0..1
+    "vignette_radius": 0.75,  # distance (0 = center, 1 = corner) where the vignette starts
+    "vignette_softness": 0.45,  # width of the transition
+    "grain": 0.0,  # noise standard deviation, as a fraction of full scale (0.03 = light)
+    "grain_mono": True,  # monochrome (luminance) or colored grain
 }
 
 
 # --------------------------------------------------------------------------
-# Flou
+# Blur
 # --------------------------------------------------------------------------
 
 def _box_rows(a: np.ndarray, r: int) -> np.ndarray:
-    """Moyenne glissante de largeur 2r+1 le long de l'axe 1 (lignes) d'un tableau (H, W, C).
+    """Moving average of width 2r+1 along axis 1 (rows) of an (H, W, C) array.
 
-    Calcul par somme cumulée : le coût ne dépend pas du rayon. Sur les bords, la
-    fenêtre est tronquée et la moyenne renormalisée (pas d'assombrissement).
-    On travaille le long des lignes, contiguës en mémoire : c'est ~6x plus rapide
-    qu'une somme cumulée verticale.
+    Computed with a cumulative sum: the cost does not depend on the radius. At the
+    edges, the window is truncated and the average renormalized (no darkening).
+    We work along rows, which are contiguous in memory: ~6x faster than a
+    vertical cumulative sum.
     """
     n = a.shape[1]
     r = min(r, (n - 1) // 2)
@@ -46,11 +46,11 @@ def _box_rows(a: np.ndarray, r: int) -> np.ndarray:
     c[:, 0] = 0.0
     np.cumsum(a, axis=1, out=c[:, 1:])
     out = np.empty_like(a, dtype=np.float32)
-    # Intérieur : fenêtre complète
+    # Interior: full window
     mid = out[:, r : n - r]
     np.subtract(c[:, 2 * r + 1 :], c[:, : n - 2 * r], out=mid)
     mid *= np.float32(1.0 / (2 * r + 1))
-    # Bords : fenêtre tronquée
+    # Edges: truncated window
     for idx in (np.arange(r), np.arange(n - r, n)):
         hi = np.minimum(idx + r + 1, n)
         lo = np.maximum(idx - r, 0)
@@ -60,10 +60,10 @@ def _box_rows(a: np.ndarray, r: int) -> np.ndarray:
 
 
 def _gauss_box_radii(sigma: float, n: int = 3) -> list[int]:
-    """Rayons de n flous « boîte » dont l'enchaînement approche une gaussienne d'écart-type sigma.
+    """Radii of n box blurs whose sequence approximates a Gaussian of std-dev sigma.
 
-    Deux largeurs impaires voisines (wl et wl+2) sont mélangées pour viser la
-    variance exacte (méthode « boxes for Gauss », I. Kutskir).
+    Two neighboring odd widths (wl and wl+2) are mixed to hit the exact
+    variance ("boxes for Gauss" method, I. Kutskir).
     """
     w_ideal = np.sqrt(12.0 * sigma * sigma / n + 1.0)
     wl = int(np.floor(w_ideal))
@@ -75,10 +75,10 @@ def _gauss_box_radii(sigma: float, n: int = 3) -> list[int]:
 
 
 def _blur_full(img: np.ndarray, sigma_px: float) -> np.ndarray:
-    """Flou gaussien approché par 3 flous « boîte » (théorème central limite), pleine résolution.
+    """Gaussian blur approximated by 3 box blurs (central limit theorem), full resolution.
 
-    Séparable : les 3 passes horizontales, puis une seule transposition pour faire
-    les 3 passes verticales le long de lignes contiguës.
+    Separable: the 3 horizontal passes first, then a single transpose so the
+    3 vertical passes also run along contiguous rows.
     """
     radii = _gauss_box_radii(sigma_px)
     out = np.asarray(img, dtype=np.float32)
@@ -90,20 +90,20 @@ def _blur_full(img: np.ndarray, sigma_px: float) -> np.ndarray:
     return np.ascontiguousarray(out.transpose(1, 0, 2))
 
 
-# Variance (px², par axe) ajoutée par la réduction 2x2 puis l'agrandissement
-# bilinéaire du chemin « mi-résolution » ; mesurée sur une impulsion.
+# Variance (px², per axis) added by the 2x2 reduction followed by the bilinear
+# upscale of the half-resolution path; measured on an impulse.
 _HALF_RES_VAR = 0.9
 
 
 def soft_blur(img: np.ndarray, sigma_px: float) -> np.ndarray:
-    """Flou gaussien doux d'écart-type sigma_px (en pixels de l'image)."""
+    """Soft Gaussian blur with standard deviation sigma_px (in image pixels)."""
     if sigma_px < 0.3:
         return img
     h, w = img.shape[:2]
     if sigma_px < 2.0 or h < 4 or w < 4:
         return _blur_full(img, sigma_px)
-    # Flou large : calcul à mi-résolution (4x moins de pixels) puis agrandissement ;
-    # le résultat étant lisse par nature, la différence est invisible.
+    # Large blur: computed at half resolution (4x fewer pixels), then upscaled;
+    # the result is smooth by nature, so the difference is invisible.
     a = np.asarray(img[: h // 2 * 2, : w // 2 * 2], dtype=np.float32)
     half = (a[0::2, 0::2] + a[1::2, 0::2] + a[0::2, 1::2] + a[1::2, 1::2]) * np.float32(0.25)
     sigma_half = float(np.sqrt(max(sigma_px**2 - _HALF_RES_VAR, 0.36) / 4.0))
@@ -116,8 +116,8 @@ def soft_blur(img: np.ndarray, sigma_px: float) -> np.ndarray:
 
 def vignette(img: np.ndarray, strength: float = 0.3, radius: float = 0.75,
              softness: float = 0.45) -> np.ndarray:
-    """Assombrit les bords. La forme suit le ratio de l'image (ellipse) ; la
-    distance vaut 0 au centre et 1 dans les coins."""
+    """Darken the edges. The shape follows the image ratio (ellipse); the
+    distance is 0 at the center and 1 in the corners."""
     if strength <= 0:
         return img
     h, w = img.shape[:2]
@@ -135,8 +135,8 @@ def vignette(img: np.ndarray, strength: float = 0.3, radius: float = 0.75,
 
 def grain(img: np.ndarray, rng: np.random.Generator, amount: float = 0.03,
           monochrome: bool = True) -> np.ndarray:
-    """Grain photographique : bruit gaussien, plus marqué dans les tons moyens
-    (comme un vrai film) et atténué dans les noirs et les blancs."""
+    """Film grain: Gaussian noise, stronger in the midtones (like real film)
+    and attenuated in the blacks and whites."""
     if amount <= 0:
         return img
     h, w = img.shape[:2]
@@ -148,11 +148,11 @@ def grain(img: np.ndarray, rng: np.random.Generator, amount: float = 0.03,
 
 
 # --------------------------------------------------------------------------
-# Chaîne complète
+# Full chain
 # --------------------------------------------------------------------------
 
 def normalize_cfg(cfg: dict | None) -> dict:
-    """Complète une configuration partielle avec les valeurs par défaut."""
+    """Fill a partial configuration with the default values."""
     return {**DEFAULTS, **(cfg or {})}
 
 
@@ -162,7 +162,7 @@ def is_active(cfg: dict | None) -> bool:
 
 
 def apply_postfx(img: np.ndarray, cfg: dict | None, rng: np.random.Generator) -> np.ndarray:
-    """Applique flou, vignette puis grain selon cfg ; renvoie une image dans [0,1]."""
+    """Apply blur, vignette, then grain according to cfg; return an image in [0,1]."""
     c = normalize_cfg(cfg)
     if not is_active(c):
         return img

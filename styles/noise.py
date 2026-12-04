@@ -1,15 +1,15 @@
-"""Bruit de Perlin maison (vectorisé numpy) et styles dérivés.
+"""Hand-written Perlin noise (numpy-vectorized) and derived styles.
 
-- ``perlin2d`` : bruit de gradient classique (Ken Perlin, 2002), évalué sur des
-  tableaux entiers de coordonnées, sans aucune boucle par pixel.
-- ``fbm`` : somme de plusieurs octaves (fractional Brownian motion), avec
-  variantes « ridged » (crêtes) et « turbulence ».
-- ``domain_warp`` : déformation du domaine façon Inigo Quilez, f(p + k·fbm(p + k·fbm(p))).
+- ``perlin2d``: classic gradient noise (Ken Perlin, 2002), evaluated on whole
+  coordinate arrays, without any per-pixel loop.
+- ``fbm``: sum of several octaves (fractional Brownian motion), with
+  "ridged" and "turbulence" variants.
+- ``domain_warp``: domain warping in the style of Inigo Quilez, f(p + k·fbm(p + k·fbm(p))).
 
-Pour tenir le budget de temps, les champs de bruit sont calculés à une résolution
-réduite (``render_scale``) puis agrandis en bicubique. Comme le bruit est lisse,
-la différence est invisible. Les éléments nets (courbes de niveau) sont ensuite
-calculés à pleine résolution sur le champ agrandi.
+To stay within the time budget, noise fields are computed at a reduced
+resolution (``render_scale``) and then upscaled bicubically. Since noise is
+smooth, the difference is invisible. Sharp features (contour lines) are then
+computed at full resolution on the upscaled field.
 """
 
 from __future__ import annotations
@@ -20,36 +20,36 @@ from utils import banded, coord_grid, pixel_width, resize_field
 
 from .base import RenderContext, StyleSpec, rnd
 
-# 16 directions de gradient régulièrement réparties sur le cercle
+# 16 gradient directions evenly spread around the circle
 _ANG = np.arange(16, dtype=np.float32) * np.float32(2 * np.pi / 16)
 _GX = np.cos(_ANG).astype(np.float32)
 _GY = np.sin(_ANG).astype(np.float32)
 
-# Rotation appliquée entre deux octaves : casse l'alignement sur la grille
+# Rotation applied between octaves: breaks alignment with the grid
 _ROT_C, _ROT_S = float(np.cos(0.62)), float(np.sin(0.62))
 
 
 # --------------------------------------------------------------------------
-# Primitives de bruit
+# Noise primitives
 # --------------------------------------------------------------------------
 
 def make_perm(rng: np.random.Generator) -> np.ndarray:
-    """Table de permutation (256 entrées, dupliquée à 512) : elle définit « quel » bruit on obtient."""
+    """Permutation table (256 entries, duplicated to 512): it defines "which" noise we get."""
     p = rng.permutation(256).astype(np.int32)
     return np.concatenate([p, p])
 
 
 def _fade(t: np.ndarray) -> np.ndarray:
-    """Courbe 6t⁵ − 15t⁴ + 10t³ : dérivées première et seconde nulles aux bords."""
+    """Curve 6t⁵ − 15t⁴ + 10t³: zero first and second derivatives at the ends."""
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 
 
 def perlin2d(x: np.ndarray, y: np.ndarray, perm: np.ndarray) -> np.ndarray:
-    """Bruit de Perlin 2D, valeurs ≈ dans [-1, 1]. x et y : tableaux diffusables (broadcast).
+    """2D Perlin noise, values ≈ in [-1, 1]. x and y: broadcastable arrays.
 
-    Optimisation : les composantes de gradient sont précalculées pour chaque entrée
-    de la table (gx[i] = GX[perm[i] & 15]). Le hachage d'un coin donne alors
-    directement son gradient, ce qui économise des indexations par pixel.
+    Optimization: gradient components are precomputed for each table entry
+    (gx[i] = GX[perm[i] & 15]). Hashing a corner then directly yields its
+    gradient, which saves per-pixel indexing.
     """
     x = np.asarray(x, dtype=np.float32)
     y = np.asarray(y, dtype=np.float32)
@@ -63,11 +63,11 @@ def perlin2d(x: np.ndarray, y: np.ndarray, perm: np.ndarray) -> np.ndarray:
     xi = x0.astype(np.int32) & 255
     yi = y0.astype(np.int32) & 255
 
-    # Hachage des coins : a -> (x, y), b -> (x+1, y) ; +1 -> ligne y+1 (table doublée : pas de modulo)
+    # Corner hashing: a -> (x, y), b -> (x+1, y); +1 -> row y+1 (doubled table: no modulo)
     a = perm[xi] + yi
     b = perm[xi + 1] + yi
 
-    # Produit scalaire gradient · vecteur (coin -> point)
+    # Dot product gradient · vector (corner -> point)
     fx1 = fx - 1.0
     fy1 = fy - 1.0
     n00 = gxt[a] * fx + gyt[a] * fy
@@ -77,7 +77,7 @@ def perlin2d(x: np.ndarray, y: np.ndarray, perm: np.ndarray) -> np.ndarray:
     n01 = gxt[a] * fx + gyt[a] * fy1
     n11 = gxt[b] * fx1 + gyt[b] * fy1
 
-    # Interpolation lissée
+    # Smoothed interpolation
     u = _fade(fx)
     v = _fade(fy)
     nx0 = n00 + u * (n10 - n00)
@@ -95,10 +95,10 @@ def fbm(
     gain: float = 0.5,
     kind: str = "fbm",
 ) -> np.ndarray:
-    """Somme d'octaves de Perlin, normalisée par la somme des amplitudes.
+    """Sum of Perlin octaves, normalized by the sum of amplitudes.
 
-    kind : « fbm » (nuageux, ≈ [-1,1]) ; « ridged » (crêtes fines, [0,1]) ;
-    « turbulence » (|bruit|, plis arrondis, [0,1]).
+    kind: "fbm" (cloudy, ≈ [-1,1]); "ridged" (thin ridges, [0,1]);
+    "turbulence" (|noise|, rounded folds, [0,1]).
     """
     total = None
     amp, norm = 1.0, 0.0
@@ -112,7 +112,7 @@ def fbm(
         total = n * amp if total is None else total + n * amp
         norm += amp
         amp *= gain
-        # Octave suivante : fréquence plus haute, coordonnées tournées et décalées
+        # Next octave: higher frequency, rotated and shifted coordinates
         x, y = (x * _ROT_C - y * _ROT_S) * lacunarity + 17.3, (x * _ROT_S + y * _ROT_C) * lacunarity + 5.9
     return total / np.float32(norm)
 
@@ -126,11 +126,11 @@ def domain_warp(
     iterations: int = 2,
     octaves: int = 4,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Déforme les coordonnées par du bruit, éventuellement de façon récursive.
+    """Warp the coordinates with noise, optionally recursively.
 
-    Itération 1 : q = (fbm(p + a), fbm(p + b)), puis p' = p + strength·q.
-    Itération 2 : on recommence à partir de p'.
-    Renvoie les coordonnées déformées.
+    Iteration 1: q = (fbm(p + a), fbm(p + b)), then p' = p + strength·q.
+    Iteration 2: repeat starting from p'.
+    Return the warped coordinates.
     """
     wx, wy = x, y
     offsets = [(0.0, 0.0, 5.2, 1.3), (1.7, 9.2, 8.3, 2.8)]
@@ -144,14 +144,14 @@ def domain_warp(
 
 
 # --------------------------------------------------------------------------
-# Aides de rendu
+# Rendering helpers
 # --------------------------------------------------------------------------
 
-_MIN_WORK_DIM = 640  # plancher de largeur de calcul : l'aperçu reste correct et rapide
+_MIN_WORK_DIM = 640  # minimum working width: the preview stays decent and fast
 
 
 def work_size(ctx: RenderContext, render_scale: float) -> tuple[int, int]:
-    """Taille de calcul réduite, sans descendre sous _MIN_WORK_DIM de large."""
+    """Reduced working size, never narrower than _MIN_WORK_DIM."""
     s = float(np.clip(render_scale, 0.1, 1.0))
     lw = min(ctx.width, max(round(ctx.width * s), _MIN_WORK_DIM))
     lh = max(2, round(lw * ctx.height / ctx.width))
@@ -165,9 +165,9 @@ def upscale(field: np.ndarray, ctx: RenderContext) -> np.ndarray:
 
 
 def normalize(f: np.ndarray, lo_pct: float = 1.0, hi_pct: float = 99.0) -> np.ndarray:
-    """Ramène un champ dans [0,1] par percentiles (robuste aux valeurs extrêmes).
+    """Map a field to [0,1] using percentiles (robust to extreme values).
 
-    Les percentiles sont estimés sur un sous-échantillon : c'est bien plus rapide.
+    Percentiles are estimated on a subsample: much faster.
     """
     sub = f[::4, ::4]
     lo, hi = np.percentile(sub, [lo_pct, hi_pct])
@@ -175,7 +175,7 @@ def normalize(f: np.ndarray, lo_pct: float = 1.0, hi_pct: float = 99.0) -> np.nd
 
 
 def apply_contrast(t: np.ndarray, contrast: float) -> np.ndarray:
-    """Contraste autour de 0.5 (1 = neutre), en courbe en S douce."""
+    """Contrast around 0.5 (1 = neutral), as a soft S-curve."""
     if contrast == 1.0:
         return t
     c = np.clip(0.5 + (t - 0.5) * contrast, 0.0, 1.0)
@@ -184,9 +184,9 @@ def apply_contrast(t: np.ndarray, contrast: float) -> np.ndarray:
 
 def smooth_noise(w: int, h: int, perm: np.ndarray, *, scale: float, octaves: int = 3,
                  max_dim: int = 512) -> np.ndarray:
-    """Champ de bruit basse fréquence (≈ [-1,1]) à la taille (h, w), calculé en petit.
+    """Low-frequency noise field (≈ [-1,1]) of size (h, w), computed small.
 
-    Utilisé pour déformer légèrement les motifs géométriques.
+    Used to slightly distort geometric patterns.
     """
     s = min(1.0, max_dim / max(w, h))
     lw, lh = max(2, round(w * s)), max(2, round(h * s))
@@ -200,7 +200,7 @@ def smooth_noise(w: int, h: int, perm: np.ndarray, *, scale: float, octaves: int
 # --------------------------------------------------------------------------
 
 def render_fbm(ctx: RenderContext, p: dict) -> np.ndarray:
-    """fBm simple colorisé par la palette."""
+    """Plain fBm colored by the palette."""
     perm = make_perm(ctx.rng)
     lw, lh = work_size(ctx, p["render_scale"])
     x, y = coord_grid(lw, lh)
@@ -213,7 +213,7 @@ def render_fbm(ctx: RenderContext, p: dict) -> np.ndarray:
 
 
 def render_warp(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Domain warping : volutes organiques, fumée, marbrures fluides."""
+    """Domain warping: organic swirls, smoke, fluid marbling."""
     perm = make_perm(ctx.rng)
     lw, lh = work_size(ctx, p["render_scale"])
     x, y = coord_grid(lw, lh)
@@ -228,10 +228,10 @@ def render_warp(ctx: RenderContext, p: dict) -> np.ndarray:
 
 
 def render_contours(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Courbes de niveau (carte topographique) sur un champ fBm éventuellement déformé.
+    """Contour lines (topographic map) over an fBm field, optionally warped.
 
-    fill : « bands » (aplats par niveau), « smooth » (dégradé continu), « none » (fond uni).
-    line_width : épaisseur des traits en fraction de la hauteur de l'image.
+    fill: "bands" (flat color per level), "smooth" (continuous gradient), "none" (plain background).
+    line_width: stroke thickness as a fraction of the image height.
     """
     perm = make_perm(ctx.rng)
     lw, lh = work_size(ctx, p["render_scale"])
@@ -240,8 +240,8 @@ def render_contours(ctx: RenderContext, p: dict) -> np.ndarray:
     if p["warp"] > 0:
         x, y = domain_warp(x, y, perm, strength=p["warp"], iterations=1, octaves=3)
     f = upscale(fbm(x, y, perm, octaves=p["octaves"]), ctx)
-    # Normalisation par le vrai min/max, sans écrêtage : un plateau écrêté tomberait
-    # pile sur un niveau entier et serait entièrement peint comme un trait.
+    # Normalize by the true min/max, without clipping: a clipped plateau would land
+    # exactly on an integer level and be entirely painted as a line.
     lo, hi = float(f.min()), float(f.max())
     f = (f - lo) / max(hi - lo, 1e-6)
 
@@ -253,7 +253,7 @@ def render_contours(ctx: RenderContext, p: dict) -> np.ndarray:
     lum = colors @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
     dark, light = colors[np.argmin(lum)], colors[np.argmax(lum)]
 
-    # Remplissage
+    # Fill
     if p["fill"] == "bands":
         img = _banded_levels(pal, g, levels, fw)
     elif p["fill"] == "smooth":
@@ -261,7 +261,7 @@ def render_contours(ctx: RenderContext, p: dict) -> np.ndarray:
     else:
         img = np.broadcast_to(dark, (ctx.height, ctx.width, 3)).copy()
 
-    # Traits : distance (en pixels) au niveau entier le plus proche
+    # Lines: distance (in pixels) to the nearest integer level
     half = p["line_width"] * ctx.height / 2.0
     if half > 0:
         dist_px = np.abs(g - np.rint(g)) / fw
@@ -278,12 +278,12 @@ def render_contours(ctx: RenderContext, p: dict) -> np.ndarray:
 
 
 def _banded_levels(pal, g, levels, fw):
-    """Aplats par niveau : la bande k prend la couleur k/levels de la palette."""
+    """Flat color per level: band k takes palette color k/levels."""
     return banded(g, lambda k: pal.sample(np.clip(k, 0, levels) / max(levels, 1)), fw)
 
 
 def render_marble(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Marbre : sinusoïde perturbée par une turbulence -> veines sinueuses."""
+    """Marble: a sine wave perturbed by turbulence -> winding veins."""
     perm = make_perm(ctx.rng)
     lw, lh = work_size(ctx, p["render_scale"])
     x, y = coord_grid(lw, lh)
@@ -299,11 +299,11 @@ def render_marble(ctx: RenderContext, p: dict) -> np.ndarray:
 
 
 def render_clouds(ctx: RenderContext, p: dict) -> np.ndarray:
-    """Nuages : ciel dégradé (moitié sombre de la palette) + masses nuageuses (moitié claire)."""
+    """Clouds: gradient sky (dark half of the palette) + cloud masses (light half)."""
     perm = make_perm(ctx.rng)
     lw, lh = work_size(ctx, p["render_scale"])
     x, y = coord_grid(lw, lh)
-    # Étirement horizontal : nuages plus réalistes
+    # Horizontal stretch: more realistic clouds
     f = fbm(x * p["scale"] / p["stretch"], y * p["scale"], perm, octaves=p["octaves"], gain=0.55)
     f = normalize(upscale(f, ctx))
     lo, hi = p["coverage"] - p["softness"], p["coverage"] + p["softness"]
@@ -311,7 +311,7 @@ def render_clouds(ctx: RenderContext, p: dict) -> np.ndarray:
     dens = dens * dens * (3.0 - 2.0 * dens)
 
     _, yy = coord_grid(ctx.width, ctx.height)
-    sky_t = np.broadcast_to((yy + 1.0) * 0.5, (ctx.height, ctx.width))  # haut -> bas
+    sky_t = np.broadcast_to((yy + 1.0) * 0.5, (ctx.height, ctx.width))  # top -> bottom
     if not p["sky_dark_top"]:
         sky_t = 1.0 - sky_t
     sky = ctx.palette.sample(sky_t * 0.5)
@@ -320,7 +320,7 @@ def render_clouds(ctx: RenderContext, p: dict) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------
-# Paramètres aléatoires
+# Random parameters
 # --------------------------------------------------------------------------
 
 _KINDS = ["fbm", "ridged", "turbulence"]
@@ -348,7 +348,7 @@ def _warp_params(rng):
         "kind": str(rng.choice(_KINDS, p=[0.7, 0.15, 0.15])),
         "contrast": rnd(rng.uniform(1.0, 1.6)),
         "reverse": bool(rng.random() < 0.5),
-        "render_scale": 0.4,  # le plus coûteux des styles ; volutes lisses, perte invisible
+        "render_scale": 0.4,  # the most expensive style; smooth swirls, invisible loss
     }
 
 

@@ -1,4 +1,4 @@
-"""Types communs à tous les styles."""
+"""Types shared by all styles."""
 
 from __future__ import annotations
 
@@ -13,11 +13,11 @@ from utils import coord_grid
 
 @dataclass(frozen=True)
 class RenderContext:
-    """Tout ce dont un style a besoin pour dessiner, hors paramètres."""
+    """Everything a style needs to draw, apart from its parameters."""
 
     width: int
     height: int
-    rng: np.random.Generator  # flux aléatoire dédié au rendu (dérivé de la seed)
+    rng: np.random.Generator  # random stream dedicated to rendering (derived from the seed)
     palette: Palette
 
     @property
@@ -25,26 +25,26 @@ class RenderContext:
         return self.width / self.height
 
     def grid(self) -> tuple[np.ndarray, np.ndarray]:
-        """Coordonnées centrées, ratio conservé : x (1, W) et y (H, 1)."""
+        """Centered coordinates, ratio preserved: x (1, W) and y (H, 1)."""
         return coord_grid(self.width, self.height)
 
 
-# Un style : (contexte, paramètres) -> image (H, W, 3) float32 dans [0, 1]
+# A style: (context, parameters) -> (H, W, 3) float32 image in [0, 1]
 StyleFn = Callable[[RenderContext, dict], np.ndarray]
-# Tirage de paramètres aléatoires « jolis par défaut », sérialisables en JSON
+# Draws random parameters that "look good by default", JSON-serializable
 ParamSampler = Callable[[np.random.Generator], dict]
 
 
 @dataclass(frozen=True)
 class StyleSpec:
-    name: str  # « famille.variante », ex. "gradient.radial"
+    name: str  # "family.variant", e.g. "gradient.radial"
     render: StyleFn
     random_params: ParamSampler
     defaults: dict
     description: str = ""
-    # Description des contrôles de l'interface, par paramètre :
+    # Description of the UI controls, per parameter:
     #   ("float", min, max) | ("int", min, max) | ("bool",) | ("choice", [options]) | ("point",)
-    # « point » = position [x, y] en fraction d'image.
+    # "point" = [x, y] position as an image fraction.
     ui: dict = field(default_factory=dict)
 
     @property
@@ -53,5 +53,5 @@ class StyleSpec:
 
 
 def rnd(x: float, nd: int = 4) -> float:
-    """Arrondit un float numpy en float Python (JSON plus lisible)."""
+    """Round a numpy float to a Python float (more readable JSON)."""
     return round(float(x), nd)

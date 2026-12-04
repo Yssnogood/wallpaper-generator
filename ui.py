@@ -1,16 +1,16 @@
-"""Interface locale Tkinter : aperçu en direct et curseurs de paramètres.
+"""Local Tkinter UI: live preview and parameter sliders.
 
-Lancement : ``python ui.py`` (ou ``python wallgen.py --ui``).
+Launch: ``python ui.py`` (or ``python wallgen.py --ui``).
 
-Fonctionnement :
-- L'état courant est une recette (comme les JSON de la CLI). Chaque modification
-  la met à jour et planifie un rendu d'aperçu, regroupé sur ~120 ms pour ne pas
-  recalculer à chaque pixel de déplacement d'un curseur.
-- Le rendu tourne dans un thread de travail : l'interface ne gèle jamais. Un seul
-  rendu à la fois ; s'il arrive des modifications pendant un rendu, on relance
-  avec l'état le plus récent dès qu'il se termine.
-- Toutes les tailles des styles sont relatives à l'image : l'aperçu est fidèle
-  à l'export pleine résolution.
+How it works:
+- The current state is a recipe (like the CLI's JSON files). Each change
+  updates it and schedules a preview render, debounced over ~120 ms so we do
+  not re-render for every pixel a slider moves.
+- Rendering runs in a worker thread: the UI never freezes. One render at a
+  time; if changes arrive during a render, we start again with the latest
+  state as soon as it finishes.
+- All style sizes are relative to the image: the preview faithfully matches
+  the full-resolution export.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from utils import DEFAULT_SIZE, build_filename, detect_screen_size, parse_size, 
 
 PALETTE_CHOICES = ["random", *PRESETS, *SCHEMES]
 
-# Contrôles du post-traitement et des propriétés de couche (même format que StyleSpec.ui)
+# Controls for post-processing and layer properties (same format as StyleSpec.ui)
 FX_UI = {
     "blur": ("float", 0.0, 10.0),
     "vignette": ("float", 0.0, 1.0),
@@ -58,7 +58,7 @@ OUT_DIR = Path("output")
 
 
 class ScrollFrame(ttk.Frame):
-    """Cadre vertical défilant (les styles ont un nombre variable de paramètres)."""
+    """Vertically scrolling frame (styles have a variable number of parameters)."""
 
     def __init__(self, master, width: int):
         super().__init__(master)
@@ -71,7 +71,7 @@ class ScrollFrame(ttk.Frame):
         self.canvas.configure(yscrollcommand=bar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
         bar.pack(side="right", fill="y")
-        # Molette : uniquement quand la souris survole le panneau
+        # Mouse wheel: only while the pointer is over the panel
         self.bind_all("<MouseWheel>", self._on_wheel, add="+")
 
     def _on_wheel(self, e):
@@ -87,7 +87,7 @@ class WallgenApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("wallgen")
-        # Fenêtre adaptée à l'écran (maximisée sous Windows)
+        # Window sized to the screen (maximized on Windows)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry(f"{min(1440, sw - 40)}x{min(860, sh - 80)}+10+10")
         root.minsize(800, 500)
@@ -103,9 +103,9 @@ class WallgenApp:
         self.recipe = wallgen.build_recipe(self.style, self.palette_spec, self.seed, export)
         self.fx = {"blur": 0.0, "vignette": 0.0, "grain": 0.0, "grain_mono": True}
         self.recipe["postfx"] = self.fx
-        self._expanded_layers: set[int] = set()  # couches dont on affiche les paramètres
+        self._expanded_layers: set[int] = set()  # layers whose parameters are shown
 
-        # État du rendu en arrière-plan
+        # Background rendering state
         self._results: queue.Queue = queue.Queue()
         self._busy = False
         self._dirty = False
@@ -114,7 +114,7 @@ class WallgenApp:
         self._preview_box = (960, 540)
         self._photo = None
         self._building = False
-        self._export_note = ""  # rappel du dernier export, gardé dans la barre d'état
+        self._export_note = ""  # reminder of the last export, kept in the status bar
 
         self._build_layout(export)
         self._rebuild_param_widgets()
@@ -123,7 +123,7 @@ class WallgenApp:
         self.schedule_preview()
 
     # ------------------------------------------------------------------
-    # Construction de l'interface
+    # Building the UI
     # ------------------------------------------------------------------
 
     def _build_layout(self, export_size):
@@ -177,7 +177,7 @@ class WallgenApp:
         ttk.Button(row, text="Défauts", command=self.reset_defaults).pack(side="left", padx=4)
         top.columnconfigure(1, weight=1)
 
-        # --- Export (packé en bas en premier : reste visible même sur un petit écran) ---
+        # --- Export (packed at the bottom first: stays visible even on a small screen) ---
         bottom = ttk.Frame(left)
         bottom.pack(side="bottom", fill="x")
         ttk.Separator(left).pack(side="bottom", fill="x", pady=8)
@@ -194,13 +194,13 @@ class WallgenApp:
         ttk.Button(bottom, text="Ouvrir une recette JSON…", command=self.open_json).grid(
             row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
-        # --- Paramètres du style (dynamiques, zone défilante qui prend la place restante) ---
+        # --- Style parameters (dynamic, scrolling area that takes the remaining space) ---
         ttk.Separator(left).pack(fill="x", pady=8)
         ttk.Label(left, text="Paramètres", font=("Segoe UI", 10, "bold")).pack(anchor="w")
         self.params_box = ScrollFrame(left, width=340)
         self.params_box.pack(fill="both", expand=True)
 
-        # --- Aperçu ---
+        # --- Preview ---
         self.preview = tk.Label(right, background="#1e1e1e", anchor="center")
         self.preview.pack(fill="both", expand=True)
         self.preview.bind("<Configure>", self._on_preview_resize)
@@ -208,8 +208,8 @@ class WallgenApp:
         self.status.pack(fill="x", pady=(6, 0))
 
     def _rebuild_param_widgets(self):
-        """(Re)crée les contrôles : post-traitement, puis un contrôle par paramètre du
-        style (d'après StyleSpec.ui), ou l'éditeur de couches pour le mode combiné."""
+        """(Re)build the controls: post-processing, then one control per style
+        parameter (from StyleSpec.ui), or the layer editor for composite mode."""
         self._building = True
         yview = self.params_box.canvas.yview()[0]
         box = self.params_box.inner
@@ -218,7 +218,7 @@ class WallgenApp:
         spec = styles.get_style(self.recipe["style"])
         self.style_desc.configure(text=spec.description)
 
-        # Post-traitement (commun à tous les styles)
+        # Post-processing (shared by all styles)
         fxf = ttk.LabelFrame(box, text="Post-traitement", padding=4)
         fxf.pack(fill="x", pady=(0, 6))
         self._controls(fxf, self.fx, FX_UI, labels=FX_LABELS)
@@ -235,8 +235,8 @@ class WallgenApp:
         self.root.after_idle(lambda: self.params_box.canvas.yview_moveto(yview))
 
     def _controls(self, parent, target: dict, ui_spec: dict, *, keys=None, labels=None):
-        """Une ligne « nom + contrôle » par clé de target ; chaque modification
-        écrit dans target puis relance l'aperçu."""
+        """One "name + control" row per key of target; each change writes into
+        target and then refreshes the preview."""
         for r, key in enumerate(keys or list(target.keys())):
             value = target[key]
             kind = ui_spec.get(key, self._infer_ui(value))
@@ -293,12 +293,12 @@ class WallgenApp:
 
     @staticmethod
     def _nice_resolution(lo, hi):
-        """Pas du curseur : ~200 crans, arrondi à une puissance de 10."""
+        """Slider step: ~200 notches, rounded to a power of 10."""
         step = (hi - lo) / 200.0
         return float(10 ** np.floor(np.log10(step))) if step > 0 else 0.01
 
     # ------------------------------------------------------------------
-    # Éditeur de couches (mode combiné)
+    # Layer editor (composite mode)
     # ------------------------------------------------------------------
 
     def _build_layers_editor(self, box, layers):
@@ -351,7 +351,7 @@ class WallgenApp:
         self._layers_changed()
 
     def _layer_reroll(self, i):
-        """Nouvelle seed et nouveaux paramètres aléatoires pour cette couche."""
+        """New seed and new random parameters for this layer."""
         layer = self._layers()[i]
         layer["seed"] = secrets.randbelow(2**31)
         fresh = new_layer(layer["style"], np.random.default_rng(layer["seed"]))
@@ -386,7 +386,7 @@ class WallgenApp:
         self._rebuild_param_widgets()
 
     # ------------------------------------------------------------------
-    # Réactions aux modifications
+    # Reacting to changes
     # ------------------------------------------------------------------
 
     def _set_value(self, target: dict, key, value):
@@ -425,7 +425,7 @@ class WallgenApp:
             self.status.configure(text=f"⚠ {e}")
             return
         self.palette_spec = spec
-        self.recipe["palette"] = new["palette"]  # les paramètres sont conservés
+        self.recipe["palette"] = new["palette"]  # parameters are kept
         self._update_swatch()
         self.schedule_preview()
 
@@ -452,7 +452,7 @@ class WallgenApp:
         self.on_seed_change()
 
     def randomize_all(self):
-        """Nouvelle seed, style et palette au hasard (l'état « random » est respecté)."""
+        """New seed, random style and palette (the "random" state is honored)."""
         self.seed = secrets.randbelow(2**31)
         self.seed_var.set(str(self.seed))
         rng = np.random.default_rng(self.seed)
@@ -493,11 +493,11 @@ class WallgenApp:
         self.palette_name.configure(text=f"{pal.name}  ·  {' '.join(self.recipe['palette']['colors'])}")
 
     # ------------------------------------------------------------------
-    # Rendu en arrière-plan
+    # Background rendering
     # ------------------------------------------------------------------
 
     def _preview_size(self):
-        """Plus grande taille qui tient dans la zone d'aperçu, au ratio de l'export."""
+        """Largest size that fits the preview area, at the export's aspect ratio."""
         ew, eh = self.recipe["size"]
         bw, bh = self._preview_box
         s = min(bw / ew, bh / eh, 1.0)
@@ -512,7 +512,7 @@ class WallgenApp:
     def _start_preview(self):
         self._after_id = None
         if self._busy:
-            self._dirty = True  # on relancera à la fin du rendu en cours
+            self._dirty = True  # we will restart when the current render ends
             return
         recipe = copy.deepcopy(self.recipe)
         recipe["size"] = list(self._preview_size())
@@ -527,7 +527,7 @@ class WallgenApp:
             try:
                 img = wallgen.render_recipe(recipe)
                 self._results.put((kind, version, recipe, img, time.perf_counter() - t0, None))
-            except Exception as exc:  # affiché dans la barre d'état, sans tuer l'interface
+            except Exception as exc:  # shown in the status bar without killing the UI
                 self._results.put((kind, version, recipe, None, 0.0, exc))
 
         threading.Thread(target=work, daemon=True).start()
@@ -563,7 +563,7 @@ class WallgenApp:
 
     def export(self):
         if self._busy:
-            self.root.after(100, self.export)  # on attend la fin de l'aperçu en cours
+            self.root.after(100, self.export)  # wait for the current preview to finish
             return
         self.on_size_change()
         self.export_btn.configure(state="disabled")
@@ -578,10 +578,10 @@ class WallgenApp:
         self.status.configure(text=f"✔ Exporté en {dt:.2f}s : {path.resolve()}")
 
     def copy_cli(self):
-        """Copie la commande qui reproduit l'image courante.
+        """Copy the command that reproduces the current image.
 
-        Pour le mode combiné (couches imbriquées, peu lisibles en ligne de commande),
-        on enregistre la recette JSON et on copie la commande --from-json.
+        For composite mode (nested layers, hard to read on a command line), we
+        save the JSON recipe and copy the --from-json command instead.
         """
         r = self.recipe
         if styles.get_style(r["style"]).family == "composite":
