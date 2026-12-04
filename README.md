@@ -35,6 +35,10 @@ python wallgen.py --from-json output/gradient-mesh_neon_s79_2560x1440_pb3bd3d.js
 # Lister les styles et les palettes
 python wallgen.py --list
 
+# Mode combiné : couches « style[:fusion[:opacité]] », avec post-traitement
+python wallgen.py --layers "gradient.mesh,geometric.hexagons:multiply:0.5" --palette sunset --grain 0.03 --vignette 0.35
+python wallgen.py --style composite --count 10      # combinaisons aléatoires
+
 # Interface graphique avec aperçu en direct
 python ui.py            # ou : python wallgen.py --ui
 ```
@@ -100,8 +104,36 @@ Les styles de bruit ont aussi un paramètre `render_scale` : par défaut, le bru
 mi-résolution puis agrandi, ce qui est invisible et environ 4 fois plus rapide. Mets-le à `1.0`
 pour une qualité maximale.
 
-Le mode combiné (couches et modes de fusion) et le post-traitement (grain, vignette, flou)
-arrivent à l'étape suivante.
+## Mode combiné (`composite.layers`)
+
+On superpose plusieurs couches. Chaque couche est un style complet, avec ses propres paramètres
+et sa propre seed. Ajouter ou retirer une couche ne modifie donc pas les autres.
+
+- **Modes de fusion** : `normal`, `multiply` (assombrit), `screen` (éclaircit), `overlay`
+  (contraste), `soft_light` (contraste doux).
+- **Par couche** : `opacity`, `mask` (`none`, `linear`, `radial` ou `noise` : où la couche
+  apparaît), `mask_angle`, `mask_invert`, `reverse_palette` (palette inversée, pour le contraste).
+- **En CLI** : `--layers "fond,couche:fusion:opacité,…"`. Un nom de famille (`noise`,
+  `geometric`…) tire une variante au hasard. Sans `--layers`, `--style composite` tire un fond
+  et une ou deux couches de dessus.
+- **Dans l'interface** : éditeur de couches. On peut changer le style d'une couche, tirer de
+  nouveaux paramètres (↻), réordonner (↑ ↓), supprimer (✕), ajouter une couche, et déplier les
+  paramètres de chaque couche.
+
+Pour une composition, *Copier commande CLI* enregistre la recette JSON et copie la commande
+`--from-json` correspondante, plus lisible qu'une ligne de paramètres imbriqués.
+
+## Post-traitement
+
+| Option CLI | Effet |
+|---|---|
+| `--blur 2` | Flou gaussien doux. Le rayon est en millièmes de la hauteur, il est donc identique en aperçu et à l'export |
+| `--vignette 0.35` | Assombrissement des bords, de forme elliptique (il suit le ratio de l'image) |
+| `--grain 0.03` | Grain photographique, plus marqué dans les tons moyens. Ajouter `--grain-color` pour un grain coloré |
+
+Ces réglages sont enregistrés dans le JSON (clé `postfx`). Avec `--from-json`, les options
+passées en ligne de commande remplacent celles de la recette. Le grain est un effet au pixel :
+il paraît plus fort dans l'aperçu réduit qu'à l'export.
 
 ## Architecture
 
@@ -115,6 +147,8 @@ styles/
   gradients.py    linéaire, radial, conique, mesh
   noise.py        Perlin vectorisé maison, fBm, domain warping + 5 styles
   geometric.py    low-poly, hexagones, cercles, rayures, Truchet
+  composite.py    couches, modes de fusion, masques
+postfx.py         flou (3 boîtes par sommes cumulées), vignette, grain
 ui.py             interface Tkinter (aperçu en direct, curseurs générés depuis StyleSpec.ui)
 ```
 
@@ -124,7 +158,11 @@ ui.py             interface Tkinter (aperçu en direct, curseurs générés depu
   paramètres, palette, rendu). Forcer un paramètre ne change donc pas les autres tirages.
 - **Performances** : tout est vectorisé, sans boucle par pixel. Le low-poly boucle sur les
   triangles et non sur les pixels. Temps de rendu en 2560x1440 : 0,2 à 1 s pour les dégradés
-  et les motifs, 1 à 3 s pour le bruit (le domain warping est le plus coûteux). L'écriture
-  du PNG prend environ 0,6 s de plus.
+  et les motifs, 1 à 2,5 s pour le bruit (le domain warping est le plus coûteux), 1 à 4 s pour
+  le mode combiné avec post-traitement. Le pire cas mesuré (domain warping + 2 couches + flou,
+  vignette et grain) a une médiane de 3,7 à 4 s. L'écriture du PNG prend environ 0,6 s de plus.
+- **Flou** : Pillow ne sait pas flouter une image en flottants. On enchaîne donc 3 flous
+  « boîte » calculés par sommes cumulées, ce qui approche une gaussienne avec un coût
+  indépendant du rayon. Au-delà de 2 px, le flou est calculé à mi-résolution.
 - **Anticrénelage** : les bords nets (bandes, joints, traits, arcs) sont adoucis
   analytiquement sur un pixel, à partir d'une distance signée ou du gradient du champ.

@@ -28,12 +28,31 @@ from tkinter import filedialog, ttk
 import numpy as np
 from PIL import Image, ImageTk
 
+import postfx
 import styles
 import wallgen
 from palettes import PRESETS, SCHEMES, Palette
-from utils import DEFAULT_SIZE, detect_screen_size, parse_size, save_output, to_uint8
+from styles.composite import BLEND_MODES, LAYER_STYLES, MASKS, new_layer
+from utils import DEFAULT_SIZE, build_filename, detect_screen_size, parse_size, save_output, to_uint8
 
 PALETTE_CHOICES = ["random", *PRESETS, *SCHEMES]
+
+# Contrôles du post-traitement et des propriétés de couche (même format que StyleSpec.ui)
+FX_UI = {
+    "blur": ("float", 0.0, 10.0),
+    "vignette": ("float", 0.0, 1.0),
+    "grain": ("float", 0.0, 0.12),
+    "grain_mono": ("bool",),
+}
+FX_LABELS = {"blur": "flou (‰)", "vignette": "vignette", "grain": "grain", "grain_mono": "grain mono"}
+LAYER_UI = {
+    "blend": ("choice", list(BLEND_MODES)),
+    "opacity": ("float", 0.0, 1.0),
+    "mask": ("choice", MASKS),
+    "mask_angle": ("float", 0.0, 360.0),
+    "mask_invert": ("bool",),
+    "reverse_palette": ("bool",),
+}
 PREVIEW_DEBOUNCE_MS = 120
 OUT_DIR = Path("output")
 
@@ -82,6 +101,9 @@ class WallgenApp:
         self.style = "noise.warp"
         self.palette_spec = "random"
         self.recipe = wallgen.build_recipe(self.style, self.palette_spec, self.seed, export)
+        self.fx = {"blur": 0.0, "vignette": 0.0, "grain": 0.0, "grain_mono": True}
+        self.recipe["postfx"] = self.fx
+        self._expanded_layers: set[int] = set()  # couches dont on affiche les paramètres
 
         # État du rendu en arrière-plan
         self._results: queue.Queue = queue.Queue()
@@ -92,6 +114,7 @@ class WallgenApp:
         self._preview_box = (960, 540)
         self._photo = None
         self._building = False
+        self._export_note = ""  # rappel du dernier export, gardé dans la barre d'état
 
         self._build_layout(export)
         self._rebuild_param_widgets()
@@ -185,21 +208,43 @@ class WallgenApp:
         self.status.pack(fill="x", pady=(6, 0))
 
     def _rebuild_param_widgets(self):
-        """(Re)crée un contrôle par paramètre, d'après StyleSpec.ui."""
+        """(Re)crée les contrôles : post-traitement, puis un contrôle par paramètre du
+        style (d'après StyleSpec.ui), ou l'éditeur de couches pour le mode combiné."""
         self._building = True
+        yview = self.params_box.canvas.yview()[0]
         box = self.params_box.inner
         for w in box.winfo_children():
             w.destroy()
         spec = styles.get_style(self.recipe["style"])
         self.style_desc.configure(text=spec.description)
-        params = self.recipe["params"]
 
-        for r, (key, value) in enumerate(params.items()):
-            kind = spec.ui.get(key, self._infer_ui(value))
-            ttk.Label(box, text=key).grid(row=r, column=0, sticky="nw", padx=(0, 6), pady=3)
-            self._make_control(box, r, key, value, kind)
-        box.columnconfigure(1, weight=1)
+        # Post-traitement (commun à tous les styles)
+        fxf = ttk.LabelFrame(box, text="Post-traitement", padding=4)
+        fxf.pack(fill="x", pady=(0, 6))
+        self._controls(fxf, self.fx, FX_UI, labels=FX_LABELS)
+
+        params = self.recipe["params"]
+        if spec.ui.get("layers") == ("layers",):
+            self._build_layers_editor(box, params["layers"])
+        else:
+            pf = ttk.Frame(box)
+            pf.pack(fill="x")
+            self._controls(pf, params, spec.ui)
+
         self._building = False
+        self.root.after_idle(lambda: self.params_box.canvas.yview_moveto(yview))
+
+    def _controls(self, parent, target: dict, ui_spec: dict, *, keys=None, labels=None):
+        """Une ligne « nom + contrôle » par clé de target ; chaque modification
+        écrit dans target puis relance l'aperçu."""
+        for r, key in enumerate(keys or list(target.keys())):
+            value = target[key]
+            kind = ui_spec.get(key, self._infer_ui(value))
+            text = (labels or {}).get(key, key)
+            ttk.Label(parent, text=text).grid(row=r, column=0, sticky="nw", padx=(0, 6), pady=3)
+            self._make_control(parent, r, value, kind,
+                               lambda v, d=target, k=key: self._set_value(d, k, v))
+        parent.columnconfigure(1, weight=1)
 
     @staticmethod
     def _infer_ui(value):
@@ -211,35 +256,40 @@ class WallgenApp:
             return ("float", 0.0, max(1.0, value * 2))
         return ("choice", [value])
 
-    def _make_control(self, box, r, key, value, kind):
+    def _make_control(self, box, r, value, kind, on_change):
         t = kind[0]
         if t in ("float", "int"):
             lo, hi = kind[1], kind[2]
             res = 1 if t == "int" else self._nice_resolution(lo, hi)
             var = tk.DoubleVar(value=value)
-            sc = tk.Scale(box, from_=lo, to=hi, resolution=res, orient="horizontal",
-                          variable=var, showvalue=True, length=220, highlightthickness=0,
-                          command=lambda v, k=key, tt=t: self.set_param(
-                              k, int(round(float(v))) if tt == "int" else round(float(v), 5)))
-            sc.grid(row=r, column=1, sticky="ew")
+            tk.Scale(box, from_=lo, to=hi, resolution=res, orient="horizontal",
+                     variable=var, showvalue=True, length=200, highlightthickness=0,
+                     command=lambda v, tt=t: on_change(
+                         int(round(float(v))) if tt == "int" else round(float(v), 5))
+                     ).grid(row=r, column=1, sticky="ew")
         elif t == "bool":
             var = tk.BooleanVar(value=bool(value))
-            ttk.Checkbutton(box, variable=var,
-                            command=lambda k=key, v=var: self.set_param(k, bool(v.get()))).grid(
+            ttk.Checkbutton(box, variable=var, command=lambda v=var: on_change(bool(v.get()))).grid(
                 row=r, column=1, sticky="w")
         elif t == "choice":
             var = tk.StringVar(value=str(value))
             cb = ttk.Combobox(box, textvariable=var, values=list(kind[1]), state="readonly", width=14)
             cb.grid(row=r, column=1, sticky="w")
-            cb.bind("<<ComboboxSelected>>", lambda e, k=key, v=var: self.set_param(k, v.get()))
+            cb.bind("<<ComboboxSelected>>", lambda e, v=var: on_change(v.get()))
         elif t == "point":
             fr = ttk.Frame(box)
             fr.grid(row=r, column=1, sticky="ew")
+            current = list(value)
+
+            def set_axis(idx, v):
+                current[idx] = round(v, 4)
+                on_change(list(current))
+
             for i, axis in enumerate("xy"):
                 var = tk.DoubleVar(value=value[i])
                 tk.Scale(fr, from_=0.0, to=1.0, resolution=0.01, orient="horizontal", label=axis,
-                         variable=var, length=220, highlightthickness=0,
-                         command=lambda v, k=key, idx=i: self.set_point(k, idx, float(v))).pack(fill="x")
+                         variable=var, length=200, highlightthickness=0,
+                         command=lambda v, idx=i: set_axis(idx, float(v))).pack(fill="x")
 
     @staticmethod
     def _nice_resolution(lo, hi):
@@ -248,22 +298,103 @@ class WallgenApp:
         return float(10 ** np.floor(np.log10(step))) if step > 0 else 0.01
 
     # ------------------------------------------------------------------
+    # Éditeur de couches (mode combiné)
+    # ------------------------------------------------------------------
+
+    def _build_layers_editor(self, box, layers):
+        for i, layer in enumerate(layers):
+            title = f"Couche {i + 1}" + ("  (fond)" if i == 0 else "")
+            lf = ttk.LabelFrame(box, text=title, padding=4)
+            lf.pack(fill="x", pady=4)
+
+            hdr = ttk.Frame(lf)
+            hdr.pack(fill="x")
+            sv = tk.StringVar(value=layer["style"])
+            cb = ttk.Combobox(hdr, textvariable=sv, values=sorted(LAYER_STYLES), state="readonly",
+                              width=20)
+            cb.pack(side="left")
+            cb.bind("<<ComboboxSelected>>", lambda e, i=i, v=sv: self._layer_set_style(i, v.get()))
+            for txt, cmd in (("✕", self._layer_delete), ("↓", lambda i: self._layer_move(i, 1)),
+                             ("↑", lambda i: self._layer_move(i, -1)), ("↻", self._layer_reroll)):
+                ttk.Button(hdr, text=txt, width=3, command=lambda i=i, c=cmd: c(i)).pack(side="right")
+
+            props = ttk.Frame(lf)
+            props.pack(fill="x", pady=(4, 0))
+            keys = (["reverse_palette"] if i == 0 else
+                    ["blend", "opacity", "mask", "mask_angle", "mask_invert", "reverse_palette"])
+            self._controls(props, layer, LAYER_UI, keys=keys,
+                           labels={"reverse_palette": "palette inversée", "mask_invert": "masque inversé",
+                                   "mask_angle": "angle masque", "blend": "fusion", "opacity": "opacité",
+                                   "mask": "masque"})
+
+            expanded = i in self._expanded_layers
+            ttk.Button(lf, text=("▾ " if expanded else "▸ ") + "paramètres du style",
+                       command=lambda i=i: self._layer_toggle(i)).pack(anchor="w", pady=(4, 0))
+            if expanded:
+                pf = ttk.Frame(lf, padding=(12, 0, 0, 0))
+                pf.pack(fill="x")
+                self._controls(pf, layer["params"], LAYER_STYLES[layer["style"]].ui)
+
+        ttk.Button(box, text="+ Ajouter une couche", command=self._layer_add).pack(fill="x", pady=4)
+
+    def _layers(self) -> list[dict]:
+        return self.recipe["params"]["layers"]
+
+    def _layers_changed(self):
+        self._rebuild_param_widgets()
+        self.schedule_preview()
+
+    def _layer_set_style(self, i, style):
+        layer = self._layers()[i]
+        fresh = new_layer(style, np.random.default_rng(layer["seed"]))
+        layer["style"], layer["params"] = style, fresh["params"]
+        self._layers_changed()
+
+    def _layer_reroll(self, i):
+        """Nouvelle seed et nouveaux paramètres aléatoires pour cette couche."""
+        layer = self._layers()[i]
+        layer["seed"] = secrets.randbelow(2**31)
+        fresh = new_layer(layer["style"], np.random.default_rng(layer["seed"]))
+        layer["params"] = fresh["params"]
+        self._layers_changed()
+
+    def _layer_move(self, i, d):
+        layers = self._layers()
+        j = i + d
+        if 0 <= j < len(layers):
+            layers[i], layers[j] = layers[j], layers[i]
+            self._expanded_layers = {j if k == i else i if k == j else k for k in self._expanded_layers}
+            self._layers_changed()
+
+    def _layer_delete(self, i):
+        layers = self._layers()
+        if len(layers) <= 1:
+            self.status.configure(text="⚠ Il faut garder au moins une couche")
+            return
+        del layers[i]
+        self._expanded_layers = {k - (k > i) for k in self._expanded_layers if k != i}
+        self._layers_changed()
+
+    def _layer_add(self):
+        rng = np.random.default_rng(secrets.randbelow(2**31))
+        style = str(rng.choice(sorted(n for n in LAYER_STYLES if n.startswith("geometric."))))
+        self._layers().append(new_layer(style, rng, blend_mode="overlay", opacity=0.5))
+        self._layers_changed()
+
+    def _layer_toggle(self, i):
+        self._expanded_layers ^= {i}
+        self._rebuild_param_widgets()
+
+    # ------------------------------------------------------------------
     # Réactions aux modifications
     # ------------------------------------------------------------------
 
-    def set_param(self, key, value):
+    def _set_value(self, target: dict, key, value):
         if self._building:
             return
-        if self.recipe["params"].get(key) != value:
-            self.recipe["params"][key] = value
+        if target.get(key) != value:
+            target[key] = value
             self.schedule_preview()
-
-    def set_point(self, key, idx, value):
-        if self._building:
-            return
-        pt = list(self.recipe["params"][key])
-        pt[idx] = round(value, 4)
-        self.set_param(key, pt)
 
     def _export_size(self):
         return tuple(self.recipe["size"])
@@ -273,6 +404,9 @@ class WallgenApp:
         new = wallgen.build_recipe(self.style, self.palette_spec, self.seed, self._export_size())
         if keep_params and new["style"] == old["style"]:
             new["params"] = old["params"]
+        new["postfx"] = self.fx
+        if new["style"] != old["style"] or not keep_params:
+            self._expanded_layers = set()
         self.recipe = new
         self._update_swatch()
         if not keep_params or new["style"] != old["style"]:
@@ -330,6 +464,7 @@ class WallgenApp:
 
     def reset_defaults(self):
         self.recipe["params"] = copy.deepcopy(styles.get_style(self.recipe["style"]).defaults)
+        self._expanded_layers = set()
         self._rebuild_param_widgets()
         self.schedule_preview()
 
@@ -420,7 +555,7 @@ class WallgenApp:
         w, h = recipe["size"]
         self.status.configure(
             text=f"{recipe['style']}  ·  {recipe['palette']['name']}  ·  seed {recipe['seed']}"
-                 f"  ·  aperçu {w}x{h} en {dt:.2f}s")
+                 f"  ·  aperçu {w}x{h} en {dt:.2f}s{self._export_note}")
 
     # ------------------------------------------------------------------
     # Export, CLI, JSON
@@ -439,21 +574,38 @@ class WallgenApp:
     def _finish_export(self, img, recipe, dt):
         path = save_output(img, recipe, OUT_DIR)
         self.export_btn.configure(state="normal")
+        self._export_note = f"   |   dernier export : {path.name}"
         self.status.configure(text=f"✔ Exporté en {dt:.2f}s : {path.resolve()}")
 
     def copy_cli(self):
+        """Copie la commande qui reproduit l'image courante.
+
+        Pour le mode combiné (couches imbriquées, peu lisibles en ligne de commande),
+        on enregistre la recette JSON et on copie la commande --from-json.
+        """
         r = self.recipe
-        parts = [
-            "python wallgen.py",
-            f"--style {r['style']}",
-            f'--palette "{self.palette_spec}"',
-            f"--seed {r['seed']}",
-            f"--size {r['size'][0]}x{r['size'][1]}",
-        ]
-        for k, v in r["params"].items():
-            val = v if isinstance(v, str) else json.dumps(v, separators=(",", ":"))
-            parts.append(f'--param "{k}={val}"')
-        cmd = " ".join(parts)
+        if styles.get_style(r["style"]).family == "composite":
+            OUT_DIR.mkdir(parents=True, exist_ok=True)
+            path = (OUT_DIR / f"{build_filename(r)}.json").resolve()
+            path.write_text(json.dumps(r, indent=2, ensure_ascii=False), encoding="utf-8")
+            cmd = f'python wallgen.py --from-json "{path}"'
+        else:
+            parts = [
+                "python wallgen.py",
+                f"--style {r['style']}",
+                f'--palette "{self.palette_spec}"',
+                f"--seed {r['seed']}",
+                f"--size {r['size'][0]}x{r['size'][1]}",
+            ]
+            for k, v in r["params"].items():
+                val = v if isinstance(v, str) else json.dumps(v, separators=(",", ":"))
+                parts.append(f'--param "{k}={val}"')
+            for k in ("grain", "vignette", "blur"):
+                if self.fx.get(k):
+                    parts.append(f"--{k} {self.fx[k]}")
+            if self.fx.get("grain") and not self.fx.get("grain_mono", True):
+                parts.append("--grain-color")
+            cmd = " ".join(parts)
         self.root.clipboard_clear()
         self.root.clipboard_append(cmd)
         self.status.configure(text="Commande copiée dans le presse-papiers")
@@ -469,6 +621,10 @@ class WallgenApp:
         except (ValueError, KeyError, json.JSONDecodeError) as e:
             self.status.configure(text=f"⚠ {e}")
             return
+        self.fx = {**{"blur": 0.0, "vignette": 0.0, "grain": 0.0, "grain_mono": True},
+                   **recipe.get("postfx", {})}
+        recipe["postfx"] = self.fx
+        self._expanded_layers = set()
         self.recipe = recipe
         self.style = recipe["style"]
         self.seed = int(recipe["seed"])

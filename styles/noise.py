@@ -348,7 +348,7 @@ def _warp_params(rng):
         "kind": str(rng.choice(_KINDS, p=[0.7, 0.15, 0.15])),
         "contrast": rnd(rng.uniform(1.0, 1.6)),
         "reverse": bool(rng.random() < 0.5),
-        "render_scale": 0.5,
+        "render_scale": 0.4,  # le plus coûteux des styles ; volutes lisses, perte invisible
     }
 
 

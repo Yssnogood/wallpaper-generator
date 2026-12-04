@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from . import geometric, gradients, noise
+from . import composite, geometric, gradients, noise
 from .base import RenderContext, StyleSpec
 
 REGISTRY: dict[str, StyleSpec] = {
-    s.name: s for mod in (gradients, noise, geometric) for s in mod.STYLES
+    s.name: s for mod in (gradients, noise, geometric, composite) for s in mod.STYLES
 }
 
 

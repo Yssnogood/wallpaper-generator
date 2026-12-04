@@ -11,6 +11,7 @@ Exemples :
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import secrets
 import sys
@@ -19,8 +20,10 @@ from pathlib import Path
 
 import numpy as np
 
+import postfx
 import styles
 from palettes import PRESETS, SCHEMES, Palette, resolve_palette
+from styles.composite import BLEND_MODES, layers_from_spec
 from styles import RenderContext, get_style, resolve_style_name
 from utils import (
     DEFAULT_SIZE,
@@ -64,12 +67,26 @@ def build_recipe(
     seed: int,
     size: tuple[int, int],
     overrides: dict | None = None,
+    *,
+    fx: dict | None = None,
+    layers_spec: str | None = None,
 ) -> dict:
-    """Fixe tous les choix aléatoires (style, paramètres, palette) dans une recette."""
+    """Fixe tous les choix aléatoires (style, paramètres, palette) dans une recette.
+
+    fx : post-traitement (voir postfx.DEFAULTS) ; layers_spec : couches du mode
+    combiné au format de la CLI (« style:fusion:opacité,… »).
+    """
     seeds = child_seeds(seed, _N_STREAMS)
+    if layers_spec and style == "random":
+        style = "composite"  # --layers implique le mode combiné
     name = resolve_style_name(style, make_rng(seeds[_S_STYLE]))
     spec = get_style(name)
-    params = {**spec.defaults, **spec.random_params(make_rng(seeds[_S_PARAMS]))}
+    params_rng = make_rng(seeds[_S_PARAMS])
+    params = {**copy.deepcopy(spec.defaults), **spec.random_params(params_rng)}
+    if layers_spec:
+        if spec.family != "composite":
+            raise ValueError("--layers ne s'utilise qu'avec --style composite")
+        params["layers"] = layers_from_spec(layers_spec, params_rng)
     for k, v in (overrides or {}).items():
         if k not in spec.defaults:
             print(f"  ! paramètre inconnu pour {name} : {k} (ignoré)", file=sys.stderr)
@@ -83,7 +100,7 @@ def build_recipe(
         "style": name,
         "params": params,
         "palette": palette.to_dict(),
-        "postfx": {},
+        "postfx": {k: v for k, v in (fx or {}).items() if v not in (None, 0, 0.0)},
     }
 
 
@@ -98,12 +115,27 @@ def render_recipe(recipe: dict) -> np.ndarray:
         palette=Palette.from_dict(recipe["palette"]),
     )
     img = get_style(recipe["style"]).render(ctx, recipe["params"])
-    return np.clip(np.asarray(img, dtype=np.float32), 0.0, 1.0)
+    img = np.clip(np.asarray(img, dtype=np.float32), 0.0, 1.0)
+    return postfx.apply_postfx(img, recipe.get("postfx"), make_rng(seeds[_S_POSTFX]))
 
 
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
+
+def _fx_from_args(args) -> dict:
+    """Options de post-traitement non nulles passées en ligne de commande."""
+    fx = {}
+    if args.grain:
+        fx["grain"] = args.grain
+        if args.grain_color:
+            fx["grain_mono"] = False
+    if args.vignette:
+        fx["vignette"] = args.vignette
+    if args.blur:
+        fx["blur"] = args.blur
+    return fx
+
 
 def _resolve_size(arg: str | None) -> tuple[int, int]:
     if arg and arg != "auto":
@@ -122,6 +154,7 @@ def _print_catalog() -> None:
     print("\nPalettes prédéfinies :", ", ".join(PRESETS))
     print("Schémas harmonieux   :", ", ".join(SCHEMES))
     print("Autres               : random, image:<chemin>[:n], #hex,#hex,…")
+    print("\nModes de fusion (--layers) :", ", ".join(BLEND_MODES))
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -139,6 +172,16 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--count", type=int, default=1, help="nombre d'images (seeds consécutives)")
     p.add_argument("--param", action="append", default=[], metavar="CLÉ=VALEUR",
                    help="force un paramètre du style (répétable), ex. --param angle=45")
+    p.add_argument("--layers", metavar="SPEC",
+                   help="couches du mode combiné : style[:fusion[:opacité]],… "
+                        f"(fusions : {', '.join(BLEND_MODES)}), ex. "
+                        "gradient.mesh,geometric.hexagons:multiply:0.5")
+    fx = p.add_argument_group("post-traitement")
+    fx.add_argument("--grain", type=float, default=0.0, help="grain, ex. 0.03 (léger) à 0.08")
+    fx.add_argument("--vignette", type=float, default=0.0, help="vignette 0..1, ex. 0.35")
+    fx.add_argument("--blur", type=float, default=0.0,
+                    help="flou doux, en millièmes de la hauteur (ex. 2)")
+    fx.add_argument("--grain-color", action="store_true", help="grain coloré au lieu de monochrome")
     p.add_argument("--from-json", type=Path, metavar="FICHIER",
                    help="régénère une image depuis sa recette JSON")
     p.add_argument("--out", type=Path, default=Path("output"), help="dossier de sortie")
@@ -163,13 +206,18 @@ def main(argv: list[str] | None = None) -> int:
             recipe = load_recipe(args.from_json)
             if args.size != "auto":  # on peut régénérer la même image à une autre taille
                 recipe["size"] = list(parse_size(args.size))
+            fx = _fx_from_args(args)
+            if fx:  # les options de post-traitement passées en CLI remplacent celles du JSON
+                recipe["postfx"] = {**recipe.get("postfx", {}), **fx}
             recipes = [recipe]
         else:
             size = _resolve_size(args.size)
             overrides = parse_overrides(args.param)
             base_seed = args.seed if args.seed is not None else secrets.randbelow(2**31)
+            fx = _fx_from_args(args)
             recipes = [
-                build_recipe(args.style, args.palette, base_seed + i, size, overrides)
+                build_recipe(args.style, args.palette, base_seed + i, size, overrides,
+                             fx=fx, layers_spec=args.layers)
                 for i in range(max(1, args.count))
             ]
     except (ValueError, KeyError, FileNotFoundError) as e:
