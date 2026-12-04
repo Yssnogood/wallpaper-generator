@@ -7,10 +7,12 @@ exactement la même image, au bit près.
 ## Installation
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
-Python 3.11 ou plus récent.
+Python 3.11 ou plus récent. On utilise `python -m pip` plutôt que `pip` : sous Windows, la commande
+`pip` n'est souvent pas dans le PATH (c'est le cas avec le gestionnaire d'installation Python ou
+le Microsoft Store), alors que `python -m pip` marche toujours.
 
 ## Utilisation rapide
 
