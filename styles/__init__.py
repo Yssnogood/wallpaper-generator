@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from . import gradients
+from . import geometric, gradients, noise
 from .base import RenderContext, StyleSpec
 
-REGISTRY: dict[str, StyleSpec] = {s.name: s for s in gradients.STYLES}
+REGISTRY: dict[str, StyleSpec] = {
+    s.name: s for mod in (gradients, noise, geometric) for s in mod.STYLES
+}
 
 
 def list_styles(family: str | None = None) -> list[str]:

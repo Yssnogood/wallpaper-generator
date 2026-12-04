@@ -34,7 +34,26 @@ python wallgen.py --from-json output/gradient-mesh_neon_s79_2560x1440_pb3bd3d.js
 
 # Lister les styles et les palettes
 python wallgen.py --list
+
+# Interface graphique avec aperçu en direct
+python ui.py            # ou : python wallgen.py --ui
 ```
+
+## Interface graphique
+
+`python ui.py` ouvre une fenêtre avec un aperçu en direct de l'image et un panneau de réglages :
+
+- **Style, palette, seed** : le bouton *Image…* extrait une palette depuis une photo. *Nouvelle*
+  tire une nouvelle seed. Si on coche *Garder les paramètres*, changer de seed ne change que
+  le tirage aléatoire interne (positions, orientations…), pas les réglages.
+- **Paramètres** : un curseur, une case à cocher ou une liste par paramètre du style, générés
+  automatiquement. L'aperçu se recalcule en arrière-plan, sans figer la fenêtre.
+- **Export** : *Exporter PNG* rend l'image à la taille d'export (PNG + JSON dans `output/`).
+  *Copier commande CLI* place dans le presse-papiers la commande qui reproduit exactement
+  l'image. *Ouvrir une recette JSON…* recharge une image déjà générée pour la retoucher.
+
+L'aperçu est fidèle à l'export : toutes les tailles (tuiles, traits, échelles de bruit) sont
+relatives à l'image, et non exprimées en pixels.
 
 Chaque image est écrite dans `output/` (modifiable avec `--out`), accompagnée d'un `.json`
 qui contient la recette complète (seed, taille, style, paramètres, couleurs de la palette).
@@ -66,8 +85,23 @@ sans zone grise.
 | `gradient.conic` | `center`, `offset` (°), `repeats`, `twist` (spirale), `mirror`, `reverse` |
 | `gradient.mesh` | `points` (nombre de points colorés), `power` (2 = très fondu, 4+ = plus franc) |
 
-Les familles `noise`, `geometric` et `composite`, ainsi que le post-traitement et l'interface
-graphique, arrivent dans les prochaines étapes.
+| `noise.fbm` | `scale`, `octaves`, `lacunarity`, `gain`, `kind` (fbm / ridged / turbulence), `contrast` |
+| `noise.warp` | `scale`, `octaves`, `strength`, `iterations` (1-2), `kind`, `contrast` |
+| `noise.contours` | `levels`, `line_width`, `line_opacity`, `fill` (bands / smooth / none), `line_color`, `warp` |
+| `noise.marble` | `veins`, `turbulence`, `angle`, `sharpness` |
+| `noise.clouds` | `coverage`, `softness`, `stretch`, `opacity`, `sky_dark_top` |
+| `geometric.lowpoly` | `cells`, `jitter`, `angle`, `color_jitter`, `relief`, `shading` |
+| `geometric.hexagons` | `size`, `gap`, `gap_color`, `color_mode` (gradient / random / rings), `shading` |
+| `geometric.concentric` | `center`, `centers`, `rings`, `distortion`, `mode` (bands / smooth), `colors` (ramp / cycle) |
+| `geometric.stripes` | `angle`, `count`, `wave_amp`, `wave_freq`, `distortion`, `mode`, `colors` |
+| `geometric.truchet` | `tile`, `variant` (arcs / diagonal), `line_width`, `fill`, `line_color` |
+
+Les styles de bruit ont aussi un paramètre `render_scale` : par défaut, le bruit est calculé à
+mi-résolution puis agrandi, ce qui est invisible et environ 4 fois plus rapide. Mets-le à `1.0`
+pour une qualité maximale.
+
+Le mode combiné (couches et modes de fusion) et le post-traitement (grain, vignette, flou)
+arrivent à l'étape suivante.
 
 ## Architecture
 
@@ -79,11 +113,18 @@ styles/
   base.py         RenderContext, StyleSpec
   __init__.py     registre des styles
   gradients.py    linéaire, radial, conique, mesh
+  noise.py        Perlin vectorisé maison, fBm, domain warping + 5 styles
+  geometric.py    low-poly, hexagones, cercles, rayures, Truchet
+ui.py             interface Tkinter (aperçu en direct, curseurs générés depuis StyleSpec.ui)
 ```
 
 - **Format interne** : `ndarray (H, W, 3) float32` en sRGB [0,1]. Le passage en uint8 n'a lieu
   qu'à l'export, avec un léger tramage qui supprime les bandes dans les dégradés.
 - **Reproductibilité** : la seed maître est dérivée en sous-flux indépendants (choix du style,
   paramètres, palette, rendu). Forcer un paramètre ne change donc pas les autres tirages.
-- **Performances** : tout est vectorisé. Une image 2560x1440 se rend en 0,1 à 0,9 s.
-  L'écriture du PNG prend environ 0,6 s de plus.
+- **Performances** : tout est vectorisé, sans boucle par pixel. Le low-poly boucle sur les
+  triangles et non sur les pixels. Temps de rendu en 2560x1440 : 0,2 à 1 s pour les dégradés
+  et les motifs, 1 à 3 s pour le bruit (le domain warping est le plus coûteux). L'écriture
+  du PNG prend environ 0,6 s de plus.
+- **Anticrénelage** : les bords nets (bandes, joints, traits, arcs) sont adoucis
+  analytiquement sur un pixel, à partir d'une distance signée ou du gradient du champ.

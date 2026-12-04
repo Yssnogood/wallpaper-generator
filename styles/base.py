@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
@@ -42,6 +42,10 @@ class StyleSpec:
     random_params: ParamSampler
     defaults: dict
     description: str = ""
+    # Description des contrôles de l'interface, par paramètre :
+    #   ("float", min, max) | ("int", min, max) | ("bool",) | ("choice", [options]) | ("point",)
+    # « point » = position [x, y] en fraction d'image.
+    ui: dict = field(default_factory=dict)
 
     @property
     def family(self) -> str:

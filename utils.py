@@ -50,6 +50,45 @@ def frac_to_coords(fx: float, fy: float, w: int, h: int) -> tuple[float, float]:
     return (fx * 2.0 - 1.0) * aspect, fy * 2.0 - 1.0
 
 
+def pixel_width(g: np.ndarray) -> np.ndarray:
+    """Variation de g d'un pixel au suivant (≈ |∇g| en pixels), équivalent de fwidth() en GLSL.
+
+    Sert à anticréneler : une transition étalée sur ``pixel_width`` a toujours la
+    largeur d'environ un pixel, quelle que soit la résolution.
+    """
+    gx = np.empty_like(g)
+    gy = np.empty_like(g)
+    gx[:, :-1] = g[:, 1:] - g[:, :-1]
+    gx[:, -1] = gx[:, -2]
+    gy[:-1, :] = g[1:, :] - g[:-1, :]
+    gy[-1, :] = gy[-2, :]
+    return np.sqrt(gx * gx + gy * gy) + np.float32(1e-6)
+
+
+def aa_coverage(signed_dist: np.ndarray, fw) -> np.ndarray:
+    """Couverture anticrénelée d'une forme : 1 à l'intérieur (distance < 0),
+    0 à l'extérieur, transition linéaire sur un pixel (fw = taille d'un pixel)."""
+    return np.clip(0.5 - signed_dist / fw, 0.0, 1.0)
+
+
+def banded(g: np.ndarray, color_of, fw: np.ndarray | None = None) -> np.ndarray:
+    """Colorise un champ g en bandes franches (bande k = [k, k+1[), anticrénelées.
+
+    color_of(k: ndarray d'entiers) -> (..., 3) couleur de chaque bande.
+    Près d'une frontière, on mélange la couleur de la bande avec celle de la
+    suivante, sur une largeur d'un pixel : bords nets mais sans escalier.
+    """
+    if fw is None:
+        fw = pixel_width(g)
+    k = np.floor(g)
+    f = g - k
+    a = np.clip((f - 1.0) / fw + 1.0, 0.0, 1.0)[..., None]
+    ki = k.astype(np.int64)
+    c0 = color_of(ki)
+    c1 = color_of(ki + 1)
+    return c0 + (c1 - c0) * a
+
+
 def mirror_repeat(t: np.ndarray, n: float) -> np.ndarray:
     """Répète un champ t ∈ [0,1] n fois en miroir (0→1→0→…) : aucune couture visible."""
     if n == 1:

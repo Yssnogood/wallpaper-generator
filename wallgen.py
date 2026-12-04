@@ -5,6 +5,7 @@ Exemples :
     python wallgen.py --style random --count 20
     python wallgen.py --from-json output/xxx.json --size 3840x2160
     python wallgen.py --list
+    python wallgen.py --ui
 """
 
 from __future__ import annotations
@@ -142,6 +143,7 @@ def make_parser() -> argparse.ArgumentParser:
                    help="régénère une image depuis sa recette JSON")
     p.add_argument("--out", type=Path, default=Path("output"), help="dossier de sortie")
     p.add_argument("--list", action="store_true", help="liste les styles et palettes")
+    p.add_argument("--ui", action="store_true", help="ouvre l'interface graphique (aperçu en direct)")
     return p
 
 
@@ -149,6 +151,11 @@ def main(argv: list[str] | None = None) -> int:
     args = make_parser().parse_args(argv)
     if args.list:
         _print_catalog()
+        return 0
+    if args.ui:
+        import ui  # import tardif : la CLI n'a pas besoin de Tkinter
+
+        ui.main()
         return 0
 
     try:
