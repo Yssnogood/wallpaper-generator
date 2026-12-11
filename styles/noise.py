@@ -319,6 +319,105 @@ def render_clouds(ctx: RenderContext, p: dict) -> np.ndarray:
     return sky + (cloud - sky) * (dens * p["opacity"])[..., None]
 
 
+def render_flow(ctx: RenderContext, p: dict) -> np.ndarray:
+    """Flow field: brush strokes following the direction of a noise field.
+
+    All particles advance together (vectorized over particles, not pixels):
+    at each step, the angle of the flow is read from an fBm evaluated only at
+    the particle positions. The resulting polylines are then drawn with
+    ImageDraw, with 2x supersampling for anti-aliasing. Counts and lengths are
+    relative to the image: the preview has the same strokes as the export.
+    """
+    from PIL import Image, ImageDraw
+
+    rng = ctx.rng
+    perm = make_perm(rng)
+    n = max(1, int(p["density"]))
+    aspect = ctx.aspect
+    step = np.float32(0.006)  # in normalized units (the image height is 2)
+    steps = max(2, int(p["length"] * 2.0 / float(step)))
+
+    # Starting points (with a margin so strokes also enter from the edges)
+    px = rng.uniform(-aspect * 1.1, aspect * 1.1, n).astype(np.float32)
+    py = rng.uniform(-1.1, 1.1, n).astype(np.float32)
+    lens = np.maximum(2, (steps * rng.uniform(0.35, 1.0, n)).astype(np.int64))
+    widths = p["width"] * rng.uniform(0.5, 1.3, n)
+    jitter = rng.uniform(-1, 1, n).astype(np.float32)
+    base = np.float32(np.deg2rad(p["angle"]))
+    scale = np.float32(p["scale"])
+    curl = np.float32(p["curl"] * np.pi)
+
+    trail = np.empty((steps + 1, n, 2), dtype=np.float32)
+    trail[0, :, 0], trail[0, :, 1] = px, py
+    first_angle = None
+    for s in range(steps):
+        a = base + curl * fbm(px * scale, py * scale, perm, octaves=3)
+        if first_angle is None:
+            first_angle = a
+        px = px + np.cos(a) * step
+        py = py + np.sin(a) * step
+        trail[s + 1, :, 0], trail[s + 1, :, 1] = px, py
+
+    # Stroke colors
+    by = p["color_by"]
+    if by == "angle":
+        t = np.mod(first_angle - base, 2 * np.pi) / (2 * np.pi)
+        t = 1.0 - np.abs(2.0 * t - 1.0)
+    elif by == "random":
+        t = rng.random(n)
+    else:  # position: diagonal gradient + small variation
+        t = (trail[0, :, 0] / (2 * aspect) + trail[0, :, 1] / 2.0) * 0.5 + 0.5
+    t = np.clip(t + jitter * 0.08, 0.0, 1.0)
+    bg_mode = p["background"]
+    if bg_mode == "light":
+        t = t * 0.75  # strokes on a light background: avoid the lightest colors
+    elif bg_mode == "dark":
+        t = 0.25 + t * 0.75
+    cols = (ctx.palette.sample(t) * 255 + 0.5).astype(np.uint8)
+    alpha = int(np.clip(p["opacity"], 0.0, 1.0) * 255)
+
+    # Background
+    ss = 2
+    W, H = ctx.width * ss, ctx.height * ss
+    if bg_mode == "gradient":
+        x, y = coord_grid(ctx.width, ctx.height)
+        bg = ctx.palette.sample(np.clip(0.5 + y * 0.25 - x * 0.08, 0, 1) * 0.6)
+        img = Image.fromarray((bg * 255 + 0.5).astype(np.uint8)).resize((W, H), Image.BILINEAR)
+    else:
+        c = ctx.palette.sample(np.float32(0.0 if bg_mode == "dark" else 1.0))
+        img = Image.new("RGB", (W, H), tuple(int(v * 255 + 0.5) for v in c))
+
+    # Drawing: normalized -> supersampled pixel coordinates
+    pix = np.empty_like(trail)
+    pix[..., 0] = (trail[..., 0] / aspect + 1.0) * 0.5 * W
+    pix[..., 1] = (trail[..., 1] + 1.0) * 0.5 * H
+    wpx = np.maximum(1, np.rint(widths * H)).astype(np.int64)
+    # Strokes are opaque within a group (no dark "beads" where segments of one
+    # polyline overlap, and no costly round joints); each group is then laid
+    # over the canvas with the chosen opacity, so strokes still show through
+    # one another from one group to the next.
+    canvas = img.convert("RGBA")
+    groups = 4
+    for g in range(groups):
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer)
+        for i in range(g, n, groups):
+            pts = pix[: lens[i] + 1 : 2, i]  # one vertex out of two is plenty for smooth curves
+            c = cols[i]
+            fill = (int(c[0]), int(c[1]), int(c[2]), 255)
+            wi = int(wpx[i])
+            draw.line(pts.ravel().tolist(), fill=fill, width=wi)
+            if wi >= 3:  # round caps
+                r = wi / 2.0
+                for qx, qy in (pts[0], pts[-1]):
+                    draw.ellipse([qx - r, qy - r, qx + r, qy + r], fill=fill)
+        if alpha < 255:
+            layer.putalpha(layer.getchannel("A").point(lambda a: a * alpha // 255))
+        canvas.alpha_composite(layer)
+    img = canvas.convert("RGB").resize((ctx.width, ctx.height), Image.BOX)
+    return np.asarray(img, dtype=np.float32) / 255.0
+
+
 # --------------------------------------------------------------------------
 # Random parameters
 # --------------------------------------------------------------------------
@@ -392,6 +491,20 @@ def _clouds_params(rng):
     }
 
 
+def _flow_params(rng):
+    return {
+        "density": int(rng.integers(600, 3000)),
+        "length": rnd(rng.uniform(0.15, 0.7)),
+        "scale": rnd(rng.uniform(0.6, 2.5)),
+        "curl": rnd(rng.uniform(0.5, 2.0)),
+        "angle": rnd(rng.uniform(0, 360), 1),
+        "width": rnd(rng.uniform(0.0015, 0.008), 5),
+        "opacity": rnd(rng.uniform(0.4, 0.9)),
+        "background": str(rng.choice(["dark", "light", "gradient"], p=[0.45, 0.25, 0.3])),
+        "color_by": str(rng.choice(["position", "angle", "random"], p=[0.45, 0.35, 0.2])),
+    }
+
+
 _RS = ("float", 0.25, 1.0)
 
 STYLES = [
@@ -443,5 +556,19 @@ STYLES = [
         {"scale": ("float", 0.3, 6.0), "octaves": ("int", 1, 9), "stretch": ("float", 0.5, 4.0),
          "coverage": ("float", 0.0, 1.0), "softness": ("float", 0.02, 0.6),
          "opacity": ("float", 0.0, 1.0), "sky_dark_top": ("bool",), "render_scale": _RS},
+    ),
+    StyleSpec(
+        "noise.flow", render_flow, _flow_params,
+        {"density": 1500, "length": 0.4, "scale": 1.2, "curl": 1.0, "angle": 0.0,
+         "width": 0.004, "opacity": 0.7, "background": "dark", "color_by": "position"},
+        "Champ de flux : coups de pinceau qui suivent le bruit",
+        # Cost grows with density × length × width (painted area): the maxima keep
+        # the worst case at a few seconds at 2560x1440.
+        {"density": ("int", 50, 5000), "length": ("float", 0.02, 1.0),
+         "scale": ("float", 0.2, 6.0), "curl": ("float", 0.0, 4.0),
+         "angle": ("float", 0.0, 360.0), "width": ("float", 0.0005, 0.015),
+         "opacity": ("float", 0.05, 1.0),
+         "background": ("choice", ["dark", "light", "gradient"]),
+         "color_by": ("choice", ["position", "angle", "random"])},
     ),
 ]

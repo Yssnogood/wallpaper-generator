@@ -11,6 +11,8 @@ How it works:
   state as soon as it finishes.
 - All style sizes are relative to the image: the preview faithfully matches
   the full-resolution export.
+- The palette editor (a separate window) edits the colors live and can save
+  them under a name in user_palettes.json, shared with the CLI.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import colorchooser, filedialog, ttk
 
 import numpy as np
 from PIL import Image, ImageTk
@@ -31,11 +33,30 @@ from PIL import Image, ImageTk
 import postfx
 import styles
 import wallgen
-from palettes import PRESETS, SCHEMES, Palette
+from palettes import (
+    ADJUST_DEFAULTS,
+    MOODS,
+    SCHEMES,
+    Palette,
+    adjust_palette,
+    delete_user_palette,
+    hex_to_rgb,
+    is_identity_adjust,
+    palette_names,
+    resolve_palette,
+    rgb_to_hex,
+    save_user_palette,
+)
 from styles.composite import BLEND_MODES, LAYER_STYLES, MASKS, new_layer
 from utils import DEFAULT_SIZE, build_filename, detect_screen_size, parse_size, save_output, to_uint8
 
-PALETTE_CHOICES = ["random", *PRESETS, *SCHEMES]
+
+def palette_choices() -> list[str]:
+    """Palette menu: random, saved palettes, presets, harmonious schemes."""
+    return ["random", *palette_names(), *SCHEMES]
+
+
+GLOBAL_PALETTE = "(globale)"  # layer menu entry: use the recipe's palette
 
 # Controls for post-processing and layer properties (same format as StyleSpec.ui)
 FX_UI = {
@@ -43,8 +64,21 @@ FX_UI = {
     "vignette": ("float", 0.0, 1.0),
     "grain": ("float", 0.0, 0.12),
     "grain_mono": ("bool",),
+    "dither": ("choice", list(postfx.DITHER_MODES)),
+    "dither_levels": ("int", 2, 8),
+    "dither_size": ("float", 1.0, 15.0),
 }
-FX_LABELS = {"blur": "flou (‰)", "vignette": "vignette", "grain": "grain", "grain_mono": "grain mono"}
+FX_LABELS = {"blur": "flou (‰)", "vignette": "vignette", "grain": "grain", "grain_mono": "grain mono",
+             "dither": "dithering", "dither_levels": "niveaux", "dither_size": "taille (‰)"}
+FX_DEFAULTS = {k: postfx.DEFAULTS[k] for k in FX_UI}
+ADJUST_UI = {
+    "hue": ("float", -180.0, 180.0),
+    "chroma": ("float", 0.0, 2.0),
+    "lightness": ("float", -0.3, 0.3),
+    "mode": ("choice", list(MOODS)),
+}
+ADJUST_LABELS = {"hue": "teinte (°)", "chroma": "saturation", "lightness": "luminosité",
+                 "mode": "ambiance"}
 LAYER_UI = {
     "blend": ("choice", list(BLEND_MODES)),
     "opacity": ("float", 0.0, 1.0),
@@ -83,6 +117,137 @@ class ScrollFrame(ttk.Frame):
             w = w.master
 
 
+def _strip_image(colors: list[str], width: int, height: int = 18) -> Image.Image:
+    pal = Palette.from_hex("strip", colors)
+    strip = pal.sample(np.linspace(0, 1, width, dtype=np.float32))
+    return Image.fromarray(to_uint8(np.broadcast_to(strip, (height, width, 3)), dither=False))
+
+
+class PaletteEditor(tk.Toplevel):
+    """Palette editing window: add, remove, reorder and pick colors.
+
+    Every change is applied live through on_apply(name, colors). "Enregistrer"
+    saves the palette under a name in user_palettes.json (then on_saved(name)),
+    which makes it available in the menus and on the command line.
+    """
+
+    def __init__(self, master, *, title: str, name: str, colors: list[str], on_apply,
+                 on_saved=None):
+        super().__init__(master)
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(master)
+        # Next to the control panel, over the preview (the controls stay visible)
+        self.geometry(f"+{master.winfo_rootx() + 380}+{master.winfo_rooty() + 40}")
+        self.colors = list(colors) or ["#000000", "#ffffff"]
+        self.on_apply = on_apply
+        self.on_saved = on_saved
+        self.name_var = tk.StringVar(value=name if name not in ("custom", "") else "")
+
+        body = ttk.Frame(self, padding=10)
+        body.pack(fill="both", expand=True)
+        self.strip = tk.Label(body, borderwidth=0)
+        self.strip.pack(fill="x", pady=(0, 8))
+        self.rows = ttk.Frame(body)
+        self.rows.pack(fill="x")
+        ttk.Button(body, text="+ Ajouter une couleur", command=self.add_color).pack(fill="x", pady=6)
+
+        ttk.Separator(body).pack(fill="x", pady=4)
+        save = ttk.Frame(body)
+        save.pack(fill="x", pady=(4, 0))
+        ttk.Label(save, text="Nom").grid(row=0, column=0, sticky="w")
+        ttk.Entry(save, textvariable=self.name_var, width=20).grid(row=0, column=1, sticky="ew", padx=4)
+        ttk.Button(save, text="Enregistrer", command=self.save).grid(row=0, column=2)
+        ttk.Button(save, text="Supprimer", command=self.delete).grid(row=0, column=3, padx=(4, 0))
+        save.columnconfigure(1, weight=1)
+        self.msg = ttk.Label(body, text="", foreground="#666", wraplength=330)
+        self.msg.pack(fill="x", pady=(6, 0))
+        ttk.Button(body, text="Fermer", command=self.destroy).pack(anchor="e", pady=(6, 0))
+        self._rebuild()
+
+    def _rebuild(self):
+        for w in self.rows.winfo_children():
+            w.destroy()
+        for i, col in enumerate(self.colors):
+            tk.Button(self.rows, background=col, activebackground=col, width=4, relief="groove",
+                      command=lambda i=i: self.pick(i)).grid(row=i, column=0, padx=(0, 6), pady=1)
+            var = tk.StringVar(value=col)
+            e = ttk.Entry(self.rows, textvariable=var, width=10)
+            e.grid(row=i, column=1, pady=1)
+            e.bind("<Return>", lambda ev, i=i, v=var: self.set_hex(i, v.get()))
+            e.bind("<FocusOut>", lambda ev, i=i, v=var: self.set_hex(i, v.get()))
+            for c, (txt, cmd) in enumerate((("↑", lambda i=i: self.move(i, -1)),
+                                            ("↓", lambda i=i: self.move(i, 1)),
+                                            ("✕", lambda i=i: self.remove(i))), start=2):
+                ttk.Button(self.rows, text=txt, width=3, command=cmd).grid(row=i, column=c)
+        self._photo = ImageTk.PhotoImage(_strip_image(self.colors, 330, 22))
+        self.strip.configure(image=self._photo)
+
+    def _changed(self):
+        self._rebuild()
+        self.on_apply(self.name_var.get().strip() or "custom", list(self.colors))
+
+    def pick(self, i):
+        _, hx = colorchooser.askcolor(color=self.colors[i], parent=self, title="Couleur")
+        if hx:
+            self.colors[i] = hx.lower()
+            self._changed()
+
+    def set_hex(self, i, text):
+        if i >= len(self.colors):
+            return
+        try:
+            hx = rgb_to_hex(hex_to_rgb(text))
+        except ValueError:
+            self.msg.configure(text=f"Couleur invalide : {text}")
+            return
+        if hx != self.colors[i]:
+            self.colors[i] = hx
+            self._changed()
+
+    def move(self, i, d):
+        j = i + d
+        if 0 <= j < len(self.colors):
+            self.colors[i], self.colors[j] = self.colors[j], self.colors[i]
+            self._changed()
+
+    def remove(self, i):
+        if len(self.colors) <= 1:
+            self.msg.configure(text="Une palette doit garder au moins une couleur")
+            return
+        del self.colors[i]
+        self._changed()
+
+    def add_color(self):
+        # Midpoint between the last two colors (or a light gray), then let the user adjust it
+        if len(self.colors) >= 2:
+            a, b = (np.array(hex_to_rgb(c)) for c in self.colors[-2:])
+            new = rgb_to_hex(b + (b - a) * 0.5)
+        else:
+            new = "#c0c0c0"
+        self.colors.append(new)
+        self._changed()
+
+    def save(self):
+        try:
+            name = save_user_palette(self.name_var.get(), self.colors)
+        except ValueError as e:
+            self.msg.configure(text=f"⚠ {e}")
+            return
+        self.msg.configure(text=f"Palette « {name} » enregistrée dans user_palettes.json")
+        if self.on_saved:
+            self.on_saved(name, list(self.colors))
+
+    def delete(self):
+        name = self.name_var.get().strip()
+        if delete_user_palette(name):
+            self.msg.configure(text=f"Palette « {name} » supprimée")
+            if self.on_saved:
+                self.on_saved(None, list(self.colors))
+        else:
+            self.msg.configure(text=f"Aucune palette enregistrée nommée « {name} »")
+
+
 class WallgenApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -101,9 +266,15 @@ class WallgenApp:
         self.style = "noise.warp"
         self.palette_spec = "random"
         self.recipe = wallgen.build_recipe(self.style, self.palette_spec, self.seed, export)
-        self.fx = {"blur": 0.0, "vignette": 0.0, "grain": 0.0, "grain_mono": True}
+        self.fx = dict(FX_DEFAULTS)
         self.recipe["postfx"] = self.fx
+        self.adjust = dict(ADJUST_DEFAULTS)  # palette variations (hue, saturation, mood…)
+        self.recipe["palette_adjust"] = self.adjust
         self._expanded_layers: set[int] = set()  # layers whose parameters are shown
+        self._editor: PaletteEditor | None = None
+        self._open_sections: set[str] = set()  # open sections (post-processing, variations)
+        self._export_queue: list[dict] = []
+        self._exported: list[Path] = []
 
         # Background rendering state
         self._results: queue.Queue = queue.Queue()
@@ -147,32 +318,38 @@ class WallgenApp:
         # --- Palette ---
         ttk.Label(top, text="Palette").grid(row=2, column=0, sticky="w", pady=(8, 0))
         self.palette_var = tk.StringVar(value=self.palette_spec)
-        pcb = ttk.Combobox(top, textvariable=self.palette_var, values=PALETTE_CHOICES, width=18)
+        pcb = ttk.Combobox(top, textvariable=self.palette_var, values=palette_choices(), width=18)
         pcb.grid(row=2, column=1, sticky="ew", pady=(8, 0))
+        self.palette_cb = pcb
         pcb.bind("<<ComboboxSelected>>", lambda e: self.on_palette_change())
         pcb.bind("<Return>", lambda e: self.on_palette_change())
         ttk.Button(top, text="Image…", width=8, command=self.pick_image_palette).grid(
             row=2, column=2, padx=(4, 0), pady=(8, 0))
         self.swatch = tk.Label(top, borderwidth=0)
         self.swatch.grid(row=3, column=0, columnspan=3, sticky="ew", pady=4)
-        self.palette_name = ttk.Label(top, text="", foreground="#666")
+        self.palette_name = ttk.Label(top, text="", foreground="#666", wraplength=330)
         self.palette_name.grid(row=4, column=0, columnspan=3, sticky="w")
+        prow = ttk.Frame(top)
+        prow.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        ttk.Button(prow, text="Éditer…", command=self.edit_palette).pack(side="left")
+        ttk.Button(prow, text="Mélanger", command=self.shuffle_palette).pack(side="left", padx=4)
+        ttk.Button(prow, text="Inverser", command=self.reverse_palette).pack(side="left")
 
         # --- Seed ---
-        ttk.Label(top, text="Seed").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(top, text="Seed").grid(row=6, column=0, sticky="w", pady=(8, 0))
         self.seed_var = tk.StringVar(value=str(self.seed))
         se = ttk.Entry(top, textvariable=self.seed_var, width=14)
-        se.grid(row=5, column=1, sticky="ew", pady=(8, 0))
+        se.grid(row=6, column=1, sticky="ew", pady=(8, 0))
         se.bind("<Return>", lambda e: self.on_seed_change())
         se.bind("<FocusOut>", lambda e: self.on_seed_change())
         ttk.Button(top, text="Nouvelle", width=10, command=self.new_seed).grid(
-            row=5, column=2, padx=(4, 0), pady=(8, 0))
+            row=6, column=2, padx=(4, 0), pady=(8, 0))
         self.keep_params = tk.BooleanVar(value=False)
         ttk.Checkbutton(top, text="Garder les paramètres en changeant de seed",
-                        variable=self.keep_params).grid(row=6, column=0, columnspan=3, sticky="w")
+                        variable=self.keep_params).grid(row=7, column=0, columnspan=3, sticky="w")
 
         row = ttk.Frame(top)
-        row.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        row.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         ttk.Button(row, text="Tout au hasard", command=self.randomize_all).pack(side="left")
         ttk.Button(row, text="Défauts", command=self.reset_defaults).pack(side="left", padx=4)
         top.columnconfigure(1, weight=1)
@@ -191,8 +368,11 @@ class WallgenApp:
         self.export_btn.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         ttk.Button(bottom, text="Copier commande CLI", command=self.copy_cli).grid(
             row=1, column=1, sticky="ew", padx=4, pady=(6, 0))
+        self.export_both_btn = ttk.Button(bottom, text="Exporter jour + nuit",
+                                          command=self.export_day_night)
+        self.export_both_btn.grid(row=2, column=0, sticky="ew", pady=(4, 0))
         ttk.Button(bottom, text="Ouvrir une recette JSON…", command=self.open_json).grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+            row=2, column=1, sticky="ew", padx=4, pady=(4, 0))
 
         # --- Style parameters (dynamic, scrolling area that takes the remaining space) ---
         ttk.Separator(left).pack(fill="x", pady=8)
@@ -218,11 +398,21 @@ class WallgenApp:
         spec = styles.get_style(self.recipe["style"])
         self.style_desc.configure(text=spec.description)
 
-        # Post-processing (shared by all styles)
-        fxf = ttk.LabelFrame(box, text="Post-traitement", padding=4)
-        fxf.pack(fill="x", pady=(0, 6))
-        self._controls(fxf, self.fx, FX_UI, labels=FX_LABELS)
+        # Shared sections, collapsible to leave room for the style parameters
+        fx_on = postfx.is_active(self.fx)
+        fxf = self._section(box, "fx", "Post-traitement" + ("  (actif)" if fx_on else ""))
+        if fxf is not None:
+            self._controls(fxf, self.fx, FX_UI, labels=FX_LABELS)
+        adj_on = not is_identity_adjust(self.adjust)
+        adf = self._section(box, "adjust", "Variations de palette" + ("  (actives)" if adj_on else ""))
+        if adf is not None:
+            grid = ttk.Frame(adf)
+            grid.pack(fill="x")
+            self._controls(grid, self.adjust, ADJUST_UI, keys=list(ADJUST_UI), labels=ADJUST_LABELS)
+            ttk.Button(adf, text="Neutre", command=self.reset_adjust).pack(anchor="e", pady=(2, 0))
 
+        ttk.Label(box, text="Paramètres du style", font=("Segoe UI", 9, "bold")).pack(
+            anchor="w", pady=(6, 2))
         params = self.recipe["params"]
         if spec.ui.get("layers") == ("layers",):
             self._build_layers_editor(box, params["layers"])
@@ -233,6 +423,21 @@ class WallgenApp:
 
         self._building = False
         self.root.after_idle(lambda: self.params_box.canvas.yview_moveto(yview))
+
+    def _section(self, box, key: str, title: str):
+        """Collapsible section: a toggle button, and the content frame when open (else None)."""
+        is_open = key in self._open_sections
+        ttk.Button(box, text=("▾ " if is_open else "▸ ") + title,
+                   command=lambda: self._toggle_section(key)).pack(fill="x", pady=(0, 2))
+        if not is_open:
+            return None
+        frame = ttk.Frame(box, padding=(8, 2, 4, 6))
+        frame.pack(fill="x")
+        return frame
+
+    def _toggle_section(self, key: str):
+        self._open_sections ^= {key}
+        self._rebuild_param_widgets()
 
     def _controls(self, parent, target: dict, ui_spec: dict, *, keys=None, labels=None):
         """One "name + control" row per key of target; each change writes into
@@ -318,6 +523,18 @@ class WallgenApp:
                              ("↑", lambda i: self._layer_move(i, -1)), ("↻", self._layer_reroll)):
                 ttk.Button(hdr, text=txt, width=3, command=lambda i=i, c=cmd: c(i)).pack(side="right")
 
+            prow = ttk.Frame(lf)
+            prow.pack(fill="x", pady=(4, 0))
+            ttk.Label(prow, text="palette").pack(side="left", padx=(0, 6))
+            pv = tk.StringVar(value=(layer.get("palette") or {}).get("name", GLOBAL_PALETTE))
+            pcb = ttk.Combobox(prow, textvariable=pv, values=[GLOBAL_PALETTE, *palette_choices()],
+                               width=16)
+            pcb.pack(side="left")
+            pcb.bind("<<ComboboxSelected>>", lambda e, i=i, v=pv: self._layer_set_palette(i, v))
+            pcb.bind("<Return>", lambda e, i=i, v=pv: self._layer_set_palette(i, v))
+            ttk.Button(prow, text="Éditer…", width=8,
+                       command=lambda i=i, v=pv: self._layer_edit_palette(i, v)).pack(side="left", padx=4)
+
             props = ttk.Frame(lf)
             props.pack(fill="x", pady=(4, 0))
             keys = (["reverse_palette"] if i == 0 else
@@ -385,6 +602,33 @@ class WallgenApp:
         self._expanded_layers ^= {i}
         self._rebuild_param_widgets()
 
+    def _layer_set_palette(self, i, var):
+        """Own palette for a layer (anything the main menu accepts), or the global one."""
+        layer = self._layers()[i]
+        spec = var.get().strip()
+        if spec in ("", GLOBAL_PALETTE):
+            layer["palette"] = None
+            var.set(GLOBAL_PALETTE)
+        else:
+            try:
+                layer["palette"] = resolve_palette(spec, np.random.default_rng(layer["seed"])).to_dict()
+            except (ValueError, KeyError, FileNotFoundError) as e:
+                self.status.configure(text=f"⚠ {e}")
+                return
+            var.set(layer["palette"]["name"])
+        self.schedule_preview()
+
+    def _layer_edit_palette(self, i, var):
+        layer = self._layers()[i]
+        current = layer.get("palette") or self.recipe["palette"]
+
+        def apply(name, colors):
+            layer["palette"] = {"name": name, "colors": colors}
+            var.set(name)
+            self.schedule_preview()
+
+        self._open_editor(f"Palette de la couche {i + 1}", current, apply)
+
     # ------------------------------------------------------------------
     # Reacting to changes
     # ------------------------------------------------------------------
@@ -394,6 +638,8 @@ class WallgenApp:
             return
         if target.get(key) != value:
             target[key] = value
+            if target is self.adjust:
+                self._update_swatch()
             self.schedule_preview()
 
     def _export_size(self):
@@ -405,6 +651,7 @@ class WallgenApp:
         if keep_params and new["style"] == old["style"]:
             new["params"] = old["params"]
         new["postfx"] = self.fx
+        new["palette_adjust"] = self.adjust
         if new["style"] != old["style"] or not keep_params:
             self._expanded_layers = set()
         self.recipe = new
@@ -427,6 +674,63 @@ class WallgenApp:
         self.palette_spec = spec
         self.recipe["palette"] = new["palette"]  # parameters are kept
         self._update_swatch()
+        self.schedule_preview()
+
+    # ------------------------------------------------------------------
+    # Palette: editor, shuffle, reverse, variations
+    # ------------------------------------------------------------------
+
+    def _set_palette(self, name: str, colors: list[str], spec: str | None = None):
+        """Replace the global palette (parameters are kept)."""
+        self.recipe["palette"] = {"name": name, "colors": list(colors)}
+        self.palette_spec = spec or ",".join(colors)
+        self.palette_var.set(self.palette_spec)
+        self._update_swatch()
+        self.schedule_preview()
+
+    def _refresh_palette_menus(self):
+        self.palette_cb.configure(values=palette_choices())
+        if styles.get_style(self.recipe["style"]).family == "composite":
+            self._rebuild_param_widgets()
+
+    def _open_editor(self, title, palette: dict, on_apply, on_saved=None):
+        if self._editor is not None and self._editor.winfo_exists():
+            self._editor.destroy()
+
+        def saved(name, colors):
+            self._refresh_palette_menus()
+            if on_saved:
+                on_saved(name, colors)
+
+        self._editor = PaletteEditor(self.root, title=title, name=palette.get("name", ""),
+                                     colors=palette["colors"], on_apply=on_apply, on_saved=saved)
+
+    def edit_palette(self):
+        def saved(name, colors):
+            if name:  # saved under a name: select it, so the CLI command uses that name
+                self._set_palette(name, colors, spec=name)
+
+        self._open_editor("Éditeur de palette", self.recipe["palette"],
+                          lambda name, colors: self._set_palette(name, colors), saved)
+
+    def shuffle_palette(self):
+        pal = self.recipe["palette"]
+        cols = list(pal["colors"])
+        if len(cols) > 1:
+            rng = np.random.default_rng(secrets.randbelow(2**31))
+            perm = rng.permutation(len(cols))
+            while len(cols) > 2 and list(perm) == list(range(len(cols))):
+                perm = rng.permutation(len(cols))
+            self._set_palette(pal["name"], [cols[k] for k in perm])
+
+    def reverse_palette(self):
+        pal = self.recipe["palette"]
+        self._set_palette(pal["name"], pal["colors"][::-1])
+
+    def reset_adjust(self):
+        self.adjust.update(ADJUST_DEFAULTS)
+        self._update_swatch()
+        self._rebuild_param_widgets()
         self.schedule_preview()
 
     def pick_image_palette(self):
@@ -485,12 +789,13 @@ class WallgenApp:
             self.schedule_preview()
 
     def _update_swatch(self):
-        pal = Palette.from_dict(self.recipe["palette"])
-        strip = pal.sample(np.linspace(0, 1, 330, dtype=np.float32))
-        img = np.broadcast_to(strip, (18, 330, 3))
-        self._swatch_photo = ImageTk.PhotoImage(Image.fromarray(to_uint8(img, dither=False)))
+        """Palette strip, with the variations applied (what the image will use)."""
+        pal = adjust_palette(Palette.from_dict(self.recipe["palette"]), self.adjust)
+        self._swatch_photo = ImageTk.PhotoImage(_strip_image(pal.to_dict()["colors"], 330))
         self.swatch.configure(image=self._swatch_photo)
-        self.palette_name.configure(text=f"{pal.name}  ·  {' '.join(self.recipe['palette']['colors'])}")
+        note = "" if is_identity_adjust(self.adjust) else "  (variations appliquées)"
+        self.palette_name.configure(
+            text=f"{pal.name}  ·  {' '.join(self.recipe['palette']['colors'])}{note}")
 
     # ------------------------------------------------------------------
     # Background rendering
@@ -539,6 +844,10 @@ class WallgenApp:
                 self._busy = False
                 if err is not None:
                     self.status.configure(text=f"⚠ Erreur de rendu : {err}")
+                    if kind == "export":  # abandon the remaining exports
+                        self._export_queue = []
+                        self.export_btn.configure(state="normal")
+                        self.export_both_btn.configure(state="normal")
                 elif kind == "preview":
                     self._show_preview(img, recipe, dt)
                 else:
@@ -553,29 +862,67 @@ class WallgenApp:
         self._photo = ImageTk.PhotoImage(Image.fromarray(to_uint8(img)))
         self.preview.configure(image=self._photo)
         w, h = recipe["size"]
+        mood = (recipe.get("palette_adjust") or {}).get("mode", "normal")
+        mood = f"  ·  {mood}" if mood != "normal" else ""
         self.status.configure(
-            text=f"{recipe['style']}  ·  {recipe['palette']['name']}  ·  seed {recipe['seed']}"
+            text=f"{recipe['style']}  ·  {recipe['palette']['name']}{mood}  ·  seed {recipe['seed']}"
                  f"  ·  aperçu {w}x{h} en {dt:.2f}s{self._export_note}")
 
     # ------------------------------------------------------------------
     # Export, CLI, JSON
     # ------------------------------------------------------------------
 
+    def _snapshot(self) -> dict:
+        """Copy of the current recipe, as saved: neutral variations are dropped
+        (same JSON as the CLI would write)."""
+        r = copy.deepcopy(self.recipe)
+        if is_identity_adjust(r.get("palette_adjust")):
+            r.pop("palette_adjust", None)
+        return r
+
     def export(self):
-        if self._busy:
-            self.root.after(100, self.export)  # wait for the current preview to finish
-            return
         self.on_size_change()
+        self._queue_exports([self._snapshot()])
+
+    def export_day_night(self):
+        """Two exports of the same image: light (day) and dark (night) moods."""
+        self.on_size_change()
+        snap = self._snapshot()
+        self._queue_exports([wallgen.with_mood(snap, m) for m in ("day", "night")])
+
+    def _queue_exports(self, recipes: list[dict]):
+        if self._export_queue:
+            return  # an export is already running
+        self._export_queue = list(recipes)
+        self._exported = []
         self.export_btn.configure(state="disabled")
-        w, h = self.recipe["size"]
-        self.status.configure(text=f"Export {w}x{h} en cours…")
-        self._launch(self._version, copy.deepcopy(self.recipe), kind="export")
+        self.export_both_btn.configure(state="disabled")
+        self._next_export()
+
+    def _next_export(self):
+        if self._busy:
+            self.root.after(100, self._next_export)  # wait for the current preview to finish
+            return
+        recipe = self._export_queue[0]
+        w, h = recipe["size"]
+        mood = (recipe.get("palette_adjust") or {}).get("mode", "normal")
+        extra = f" ({mood})" if mood != "normal" else ""
+        self.status.configure(text=f"Export {w}x{h}{extra} en cours…")
+        self._launch(self._version, recipe, kind="export")
 
     def _finish_export(self, img, recipe, dt):
         path = save_output(img, recipe, OUT_DIR)
+        self._exported.append(path)
+        self._export_queue.pop(0)
+        if self._export_queue:
+            self._next_export()
+            return
         self.export_btn.configure(state="normal")
-        self._export_note = f"   |   dernier export : {path.name}"
-        self.status.configure(text=f"✔ Exporté en {dt:.2f}s : {path.resolve()}")
+        self.export_both_btn.configure(state="normal")
+        names = " + ".join(p.name for p in self._exported)
+        self._export_note = f"   |   dernier export : {names}"
+        self.status.configure(text=f"✔ Exporté en {dt:.2f}s : {self._exported[-1].resolve()}"
+                                   + (f" (+{len(self._exported) - 1})" if len(self._exported) > 1 else ""))
 
     def copy_cli(self):
         """Copy the command that reproduces the current image.
@@ -583,7 +930,7 @@ class WallgenApp:
         For composite mode (nested layers, hard to read on a command line), we
         save the JSON recipe and copy the --from-json command instead.
         """
-        r = self.recipe
+        r = self._snapshot()
         if styles.get_style(r["style"]).family == "composite":
             OUT_DIR.mkdir(parents=True, exist_ok=True)
             path = (OUT_DIR / f"{build_filename(r)}.json").resolve()
@@ -605,6 +952,16 @@ class WallgenApp:
                     parts.append(f"--{k} {self.fx[k]}")
             if self.fx.get("grain") and not self.fx.get("grain_mono", True):
                 parts.append("--grain-color")
+            if self.fx.get("dither", "none") != "none":
+                parts.append(f"--dither {self.fx['dither']} --dither-levels {self.fx['dither_levels']}"
+                             f" --dither-size {self.fx['dither_size']}")
+            a = self.adjust
+            for flag, key, neutral in (("--hue-shift", "hue", 0.0), ("--saturation", "chroma", 1.0),
+                                       ("--lightness", "lightness", 0.0)):
+                if a[key] != neutral:
+                    parts.append(f"{flag} {a[key]}")
+            if a["mode"] != "normal":
+                parts.append(f"--mode {a['mode']}")
             cmd = " ".join(parts)
         self.root.clipboard_clear()
         self.root.clipboard_append(cmd)
@@ -621,9 +978,10 @@ class WallgenApp:
         except (ValueError, KeyError, json.JSONDecodeError) as e:
             self.status.configure(text=f"⚠ {e}")
             return
-        self.fx = {**{"blur": 0.0, "vignette": 0.0, "grain": 0.0, "grain_mono": True},
-                   **recipe.get("postfx", {})}
+        self.fx = {**FX_DEFAULTS, **recipe.get("postfx", {})}
         recipe["postfx"] = self.fx
+        self.adjust = {**ADJUST_DEFAULTS, **recipe.get("palette_adjust", {})}
+        recipe["palette_adjust"] = self.adjust
         self._expanded_layers = set()
         self.recipe = recipe
         self.style = recipe["style"]

@@ -18,7 +18,10 @@ class RenderContext:
     width: int
     height: int
     rng: np.random.Generator  # random stream dedicated to rendering (derived from the seed)
-    palette: Palette
+    palette: Palette  # already adjusted (variations, day/night)
+    # Palette variations of the recipe: composite mode applies them to layers
+    # that have their own palette.
+    palette_adjust: dict | None = None
 
     @property
     def aspect(self) -> float:

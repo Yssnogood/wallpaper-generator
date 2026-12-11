@@ -369,6 +369,191 @@ def _truchet_params(rng):
 
 
 # --------------------------------------------------------------------------
+# Voronoi
+# --------------------------------------------------------------------------
+
+_NEIGHBORS = [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
+_NB_DX = np.array([d[0] for d in _NEIGHBORS], dtype=np.int64)
+_NB_DY = np.array([d[1] for d in _NEIGHBORS], dtype=np.int64)
+
+
+def _voronoi_field(ctx: RenderContext, cells: float, jitter: float):
+    """Voronoi diagram of one feature point per grid cell (jittered).
+
+    Return, per pixel: the id of the nearest point, its position (cx, cy), and
+    the exact distance to the nearest cell border (in cell units). The border
+    distance uses the bisector method (I. Quilez): for each neighbor point, the
+    distance to the perpendicular bisector between it and the nearest point;
+    the minimum is the distance to the cell edge. With b the nearest point and
+    p another one (vectors from the pixel), that distance is
+    (|p|² − |b|²) / (2·|p − b|).
+
+    The image is processed in bands of pixel rows that share the same grid row:
+    within a band, the x offset of each neighbor point only depends on the
+    column, so the lookups are 1D and the temporary arrays stay small.
+    """
+    w, h = ctx.width, ctx.height
+    S = 2.0 / max(float(cells), 0.5)  # grid cell size (the image height is 2)
+    xs, ys = ctx.grid()
+    u = ((xs[0] + ctx.aspect) / S).astype(np.float32)  # (W,)
+    v = ((ys[:, 0] + 1.0) / S).astype(np.float32)  # (H,)
+    gx = np.floor(u).astype(np.int64)
+    gy = np.floor(v).astype(np.int64)
+    nx, ny = int(gx.max()) + 3, int(gy.max()) + 3
+    # One random point per cell (+1 cell of margin on each side)
+    j = float(np.clip(jitter, 0.0, 1.0))
+    off = (0.5 + (ctx.rng.random((ny, nx, 2), dtype=np.float32) - 0.5) * j).astype(np.float32)
+    ids = ctx.rng.permutation(nx * ny).reshape(ny, nx)
+    lu = u - gx  # local x position in the grid cell, (W,)
+    cols = np.arange(w)
+
+    cell_id = np.empty((h, w), dtype=np.int64)
+    cx = np.empty((h, w), dtype=np.float32)
+    cy = np.empty((h, w), dtype=np.float32)
+    edge = np.empty((h, w), dtype=np.float32)
+    bounds = [0, *(np.flatnonzero(np.diff(gy)) + 1).tolist(), h]
+    px = np.empty((9, w), dtype=np.float32)
+    oy = np.empty((9, w), dtype=np.float32)
+    for b0, b1 in zip(bounds[:-1], bounds[1:]):
+        g = int(gy[b0])
+        for k, (dx, dy) in enumerate(_NEIGHBORS):
+            o = off[g + 1 + dy, gx + 1 + dx]  # (W, 2)
+            px[k] = dx + o[:, 0] - lu
+            oy[k] = dy + o[:, 1]
+        for r0 in range(b0, b1, 48):  # chunks of rows: temporaries fit in cache
+            r1 = min(r0 + 48, b1)
+            lv = (v[r0:r1] - g)[None, :, None]  # (1, hb, 1)
+            py = oy[:, None, :] - lv  # (9, hb, W)
+            d = px[:, None, :] ** 2 + py * py
+            kb = np.argmin(d, axis=0)  # nearest neighbor index, (hb, W)
+            dbest = np.take_along_axis(d, kb[None], 0)[0]
+            bx = px[kb, cols]
+            by = np.take_along_axis(py, kb[None], 0)[0]
+            e = np.full(kb.shape, np.inf, dtype=np.float32)
+            for k in range(9):
+                ex = px[k] - bx
+                ey = py[k] - by
+                dist = (d[k] - dbest) / (2.0 * np.sqrt(ex * ex + ey * ey) + np.float32(1e-9))
+                dist[kb == k] = np.inf
+                np.minimum(e, dist, out=e)
+            cgx = gx[None, :] + _NB_DX[kb]  # grid cell of the nearest point
+            cgy = g + _NB_DY[kb]
+            cell_id[r0:r1] = ids[cgy + 1, cgx + 1]
+            cx[r0:r1] = (u[None, :] + bx) * S - ctx.aspect
+            cy[r0:r1] = (v[r0:r1, None] + by) * S - 1.0
+            edge[r0:r1] = e
+    return cell_id, cx, cy, edge, S
+
+
+def voronoi(ctx: RenderContext, p: dict) -> np.ndarray:
+    """Voronoi cells: flat tiles ("cells"), stained glass with lead lines
+    ("stained") or dried, cracked ground ("cracked").
+
+    cells: number of cells per image height; edge_width: border thickness as a
+    fraction of a cell; shading: darkening towards the cell borders (relief).
+    """
+    cell_id, cx, cy, edge, S = _voronoi_field(ctx, p["cells"], p["jitter"])
+    n_ids = int(cell_id.max()) + 1
+    rnd_cell = np.random.default_rng(int(ctx.rng.integers(2**31))).random(n_ids).astype(np.float32)
+    r = rnd_cell[cell_id]
+    base = _direction_field(cx, cy, ctx.aspect, p["angle"])
+    mode = p["mode"]
+    pal = ctx.palette
+    dark, light = _dark_light(pal)
+
+    if mode == "stained":
+        # Saturated, very varied tiles, lit from the center of each cell
+        t = np.clip(base * 0.35 + r * 0.65 + (r - 0.5) * p["color_jitter"], 0, 1)
+    elif mode == "cracked":
+        t = np.clip(0.25 + base * 0.55 + (r - 0.5) * p["color_jitter"] * 0.5, 0, 1)
+    else:
+        t = np.clip(base + (r - 0.5) * 2 * p["color_jitter"], 0, 1)
+    col = pal.sample(t)
+
+    e = edge / np.float32(0.5)  # 0 on the border, ~1 at the center of the cell
+    if p["shading"] > 0:
+        if mode == "stained":
+            glow = np.clip(e, 0, 1)
+            col = col * (1.0 - p["shading"] * 0.6 + p["shading"] * 0.6 * glow)[..., None]
+        else:
+            k = 1.0 - np.clip(e * 1.5, 0, 1)
+            col = col * (1.0 - p["shading"] * k * k)[..., None]
+
+    width = p["edge_width"] * (2.2 if mode == "stained" else 1.0)
+    if width > 0:
+        line = light if p["edge_color"] == "light" else dark
+        if mode == "stained" and p["edge_color"] == "auto":
+            line = dark * 0.35
+        elif mode == "cracked" and p["edge_color"] == "auto":
+            line = dark * 0.6
+        fw = np.float32(2.0 / ctx.height / S)  # size of a pixel in cell units
+        cover = aa_coverage(edge - width / 2.0, fw)[..., None]
+        col = col + (line - col) * cover
+    return col
+
+
+def _voronoi_params(rng):
+    mode = str(rng.choice(["cells", "stained", "cracked"], p=[0.4, 0.35, 0.25]))
+    return {
+        "cells": rnd(rng.uniform(4, 14) if mode != "cracked" else rng.uniform(6, 20)),
+        "jitter": rnd(rng.uniform(0.6, 1.0)),
+        "mode": mode,
+        "edge_width": rnd(rng.uniform(0.02, 0.08) if mode != "cells" else rng.uniform(0.0, 0.05)),
+        "edge_color": "auto",
+        "angle": rnd(rng.uniform(0, 360), 1),
+        "color_jitter": rnd(rng.uniform(0.1, 0.5)),
+        "shading": rnd(rng.uniform(0.1, 0.6)),
+    }
+
+
+# --------------------------------------------------------------------------
+# Waves / interference
+# --------------------------------------------------------------------------
+
+def waves(ctx: RenderContext, p: dict) -> np.ndarray:
+    """Interference of circular waves emitted by a few sources (like ripples
+    on water). Each source has its own wavelength and phase; the amplitude
+    decays with distance (decay).
+    """
+    x, y = ctx.grid()
+    rng = ctx.rng
+    n = max(1, int(p["sources"]))
+    total = np.zeros((ctx.height, ctx.width), dtype=np.float32)
+    lam0 = max(float(p["wavelength"]), 0.005) * 2.0  # fraction of height -> normalized units
+    for _ in range(n):
+        fx, fy = rng.uniform(-0.15, 1.15, 2)
+        cx, cy = frac_to_coords(float(fx), float(fy), ctx.width, ctx.height)
+        lam = lam0 * float(np.exp(rng.uniform(-1, 1) * p["spread"]))
+        phase = float(rng.uniform(0, 2 * np.pi))
+        d = np.sqrt((x - cx) ** 2 + (y - cy) ** 2)
+        amp = np.exp(-p["decay"] * d) if p["decay"] > 0 else np.float32(1.0)
+        total += np.cos(d * np.float32(2 * np.pi / lam) + np.float32(phase)) * amp
+    lo, hi = float(total.min()), float(total.max())
+    t = (total - lo) / max(hi - lo, 1e-6)
+    if p["mode"] == "bands":
+        levels = max(2, int(p["levels"]))
+        g = t * (levels - 1e-3)
+        return banded(g, lambda k: ctx.palette.sample(np.clip(k, 0, levels - 1) / (levels - 1)))
+    c = float(p["contrast"])
+    if c != 1.0:
+        t = np.clip(0.5 + (t - 0.5) * c, 0.0, 1.0)
+        t = t * t * (3.0 - 2.0 * t)
+    return ctx.palette.sample(t)
+
+
+def _waves_params(rng):
+    return {
+        "sources": int(rng.integers(2, 6)),
+        "wavelength": rnd(rng.uniform(0.04, 0.2)),
+        "spread": rnd(rng.uniform(0.0, 0.5)),
+        "decay": rnd(rng.uniform(0.0, 1.0)),
+        "mode": str(rng.choice(["smooth", "bands"], p=[0.55, 0.45])),
+        "levels": int(rng.integers(4, 10)),
+        "contrast": rnd(rng.uniform(1.0, 1.8)),
+    }
+
+
+# --------------------------------------------------------------------------
 # Style declarations
 # --------------------------------------------------------------------------
 
@@ -421,5 +606,25 @@ STYLES = [
          "line_width": ("float", 0.0, 0.5), "fill": ("bool",),
          "line_color": ("choice", ["auto", "dark", "light", "palette"]),
          "angle": ("float", 0.0, 360.0)},
+    ),
+    StyleSpec(
+        "geometric.voronoi", voronoi, _voronoi_params,
+        {"cells": 8.0, "jitter": 0.9, "mode": "cells", "edge_width": 0.03, "edge_color": "auto",
+         "angle": 45.0, "color_jitter": 0.3, "shading": 0.3},
+        "Cellules de Voronoï (aplats, vitrail, sol craquelé)",
+        {"cells": ("float", 1.0, 40.0), "jitter": ("float", 0.0, 1.0),
+         "mode": ("choice", ["cells", "stained", "cracked"]), "edge_width": ("float", 0.0, 0.3),
+         "edge_color": ("choice", ["auto", "dark", "light"]), "angle": ("float", 0.0, 360.0),
+         "color_jitter": ("float", 0.0, 1.0), "shading": ("float", 0.0, 1.0)},
+    ),
+    StyleSpec(
+        "geometric.waves", waves, _waves_params,
+        {"sources": 3, "wavelength": 0.1, "spread": 0.2, "decay": 0.3, "mode": "smooth",
+         "levels": 6, "contrast": 1.3},
+        "Interférences d'ondes circulaires",
+        {"sources": ("int", 1, 10), "wavelength": ("float", 0.01, 0.5),
+         "spread": ("float", 0.0, 1.0), "decay": ("float", 0.0, 3.0),
+         "mode": ("choice", ["smooth", "bands"]), "levels": ("int", 2, 16),
+         "contrast": ("float", 0.5, 3.0)},
     ),
 ]

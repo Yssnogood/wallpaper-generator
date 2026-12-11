@@ -1,7 +1,8 @@
-"""Post-processing: soft blur, vignette, grain.
+"""Post-processing: soft blur, vignette, grain, retro dithering.
 
 All effects work on the float (H, W, 3) image in [0,1] and are vectorized.
-Order of application: blur -> vignette -> grain (grain must stay sharp).
+Order of application: blur -> vignette -> grain -> dither (grain must stay
+sharp; dithering comes last because it quantizes the final colors).
 
 Strengths are resolution-independent, except grain: it is a per-pixel effect
 by nature, so it looks stronger in a downscaled preview than in the export.
@@ -23,7 +24,11 @@ DEFAULTS = {
     "vignette_softness": 0.45,  # width of the transition
     "grain": 0.0,  # noise standard deviation, as a fraction of full scale (0.03 = light)
     "grain_mono": True,  # monochrome (luminance) or colored grain
+    "dither": "none",  # none | bayer | halftone
+    "dither_levels": 4,  # Bayer: levels per channel (2 = 8 colors, very retro)
+    "dither_size": 3.0,  # size of a dither "pixel" in thousandths of the height (halftone: ×3)
 }
+DITHER_MODES = ("none", "bayer", "halftone")
 
 
 # --------------------------------------------------------------------------
@@ -148,6 +153,78 @@ def grain(img: np.ndarray, rng: np.random.Generator, amount: float = 0.03,
 
 
 # --------------------------------------------------------------------------
+# Retro dithering
+# --------------------------------------------------------------------------
+
+def _bayer(n: int) -> np.ndarray:
+    """n x n Bayer matrix (n power of 2), thresholds in (0, 1)."""
+    m = np.zeros((1, 1), dtype=np.float32)
+    while m.shape[0] < n:
+        m = np.block([[4 * m, 4 * m + 2], [4 * m + 3, 4 * m + 1]])
+    return ((m + 0.5) / m.size).astype(np.float32)
+
+
+_BAYER8 = _bayer(8)
+
+
+def bayer_dither(img: np.ndarray, levels: int = 4, block: int = 1) -> np.ndarray:
+    """Ordered dithering (8x8 Bayer matrix), per channel, on "big pixels" of
+    block x block: limited color count and crosshatch patterns of old screens."""
+    h, w = img.shape[:2]
+    levels = max(2, int(levels))
+    block = max(1, int(block))
+    small = img
+    if block > 1:
+        sw, sh = -(-w // block), -(-h // block)
+        small = resize_field(img, sw, sh, resample=Image.BOX)
+    sh, sw = small.shape[:2]
+    thr = np.tile(_BAYER8, (-(-sh // 8), -(-sw // 8)))[:sh, :sw, None]
+    q = np.floor(small * np.float32(levels - 1) + thr) / np.float32(levels - 1)
+    if block > 1:
+        q = np.repeat(np.repeat(q, block, axis=0), block, axis=1)[:h, :w]
+    return q
+
+
+def halftone(img: np.ndarray, cell: float) -> np.ndarray:
+    """Halftone: on a 45° grid, one dot per cell whose area follows the darkness
+    of the image; dots keep the local color (darkened), on a cream paper."""
+    h, w = img.shape[:2]
+    cell = max(3.0, float(cell))
+    ys = np.arange(h, dtype=np.float32)[:, None] + 0.5
+    xs = np.arange(w, dtype=np.float32)[None, :] + 0.5
+    c, s = np.float32(np.sqrt(0.5)), np.float32(np.sqrt(0.5))
+    u = (xs * c + ys * s) / cell  # rotated grid coordinates
+    v = (-xs * s + ys * c) / cell
+    cu, cv = np.floor(u) + 0.5, np.floor(v) + 0.5
+    du, dv = u - cu, v - cv
+    dist = np.sqrt(du * du + dv * dv) * cell  # distance to the cell center, in pixels
+    # Color at the cell center: lookup into a downscaled image (average of the area)
+    px = (cu * c - cv * s) * cell
+    py = (cu * s + cv * c) * cell
+    step = max(1, int(cell / 2))
+    small = resize_field(img, -(-w // step), -(-h // step), resample=Image.BOX)
+    iy = np.clip((py / step).astype(np.int64), 0, small.shape[0] - 1)
+    ix = np.clip((px / step).astype(np.int64), 0, small.shape[1] - 1)
+    col = small[iy, ix]
+    lum = col @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    radius = np.sqrt(np.clip(1.0 - lum, 0.0, 1.0) / np.float32(np.pi)) * np.float32(cell * 1.08)
+    cover = np.clip(radius - dist + 0.5, 0.0, 1.0)[..., None]
+    paper = np.array([0.96, 0.94, 0.89], dtype=np.float32)
+    ink = col * np.float32(0.8)
+    return paper + (ink - paper) * cover
+
+
+def dither(img: np.ndarray, mode: str, levels: int, size_px: float) -> np.ndarray:
+    if mode == "none":
+        return img
+    if mode == "bayer":
+        return bayer_dither(img, levels, max(1, round(size_px)))
+    if mode == "halftone":
+        return halftone(img, size_px * 3.0)
+    raise ValueError(f"Dithering inconnu : {mode!r} (choix : {', '.join(DITHER_MODES)})")
+
+
+# --------------------------------------------------------------------------
 # Full chain
 # --------------------------------------------------------------------------
 
@@ -158,11 +235,11 @@ def normalize_cfg(cfg: dict | None) -> dict:
 
 def is_active(cfg: dict | None) -> bool:
     c = normalize_cfg(cfg)
-    return c["blur"] > 0 or c["vignette"] > 0 or c["grain"] > 0
+    return c["blur"] > 0 or c["vignette"] > 0 or c["grain"] > 0 or c["dither"] != "none"
 
 
 def apply_postfx(img: np.ndarray, cfg: dict | None, rng: np.random.Generator) -> np.ndarray:
-    """Apply blur, vignette, then grain according to cfg; return an image in [0,1]."""
+    """Apply blur, vignette, grain, then dithering according to cfg; return an image in [0,1]."""
     c = normalize_cfg(cfg)
     if not is_active(c):
         return img
@@ -170,4 +247,5 @@ def apply_postfx(img: np.ndarray, cfg: dict | None, rng: np.random.Generator) ->
     out = soft_blur(img, c["blur"] * h / 1000.0)
     out = vignette(out, c["vignette"], c["vignette_radius"], c["vignette_softness"])
     out = grain(out, rng, c["grain"], c["grain_mono"])
-    return np.clip(out, 0.0, 1.0)
+    out = np.clip(out, 0.0, 1.0)
+    return dither(out, c["dither"], c["dither_levels"], c["dither_size"] * h / 1000.0)

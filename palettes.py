@@ -7,6 +7,8 @@ directly.
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -240,10 +242,135 @@ PRESETS: dict[str, list[str]] = {
 
 
 def preset(name: str) -> Palette:
-    """Preset palette by name."""
-    if name not in PRESETS:
-        raise KeyError(f"Palette inconnue : {name!r} (choix : {', '.join(PRESETS)})")
-    return Palette.from_hex(name, PRESETS[name])
+    """Named palette: a preset, or a palette saved by the user."""
+    if name in PRESETS:
+        return Palette.from_hex(name, PRESETS[name])
+    user = load_user_palettes()
+    if name in user:
+        return Palette.from_hex(name, user[name])
+    raise KeyError(f"Palette inconnue : {name!r} (choix : {', '.join(palette_names())})")
+
+
+# --------------------------------------------------------------------------
+# User palettes (saved by name in a JSON file, usable from the CLI and the UI)
+# --------------------------------------------------------------------------
+
+USER_PALETTES_PATH = Path(__file__).resolve().with_name("user_palettes.json")
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
+_RESERVED = {"random", "custom", "image"}
+
+
+def load_user_palettes(path: Path | None = None) -> dict[str, list[str]]:
+    """{name: [hex, …]} read from user_palettes.json (empty if the file is missing)."""
+    path = path or USER_PALETTES_PATH
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return {str(k): [str(c) for c in v] for k, v in data.items() if isinstance(v, list) and v}
+
+
+def _write_user_palettes(data: dict, path: Path | None = None) -> None:
+    path = path or USER_PALETTES_PATH
+    path.write_text(json.dumps(dict(sorted(data.items())), indent=2), encoding="utf-8")
+
+
+def validate_palette_name(name: str) -> str:
+    name = name.strip()
+    if not _NAME_RE.fullmatch(name):
+        raise ValueError(f"Nom de palette invalide : {name!r} "
+                         "(lettres, chiffres, - et _ ; 40 caractères max)")
+    if name in PRESETS or name in SCHEMES or name in _RESERVED:
+        raise ValueError(f"{name!r} est un nom réservé (preset ou schéma)")
+    return name
+
+
+def save_user_palette(name: str, hexes: list[str], path: Path | None = None) -> str:
+    """Save (or overwrite) a named palette. Return the normalized name."""
+    name = validate_palette_name(name)
+    colors = [rgb_to_hex(hex_to_rgb(h)) for h in hexes]  # validates and normalizes
+    if not colors:
+        raise ValueError("Une palette doit contenir au moins une couleur")
+    data = load_user_palettes(path)
+    data[name] = colors
+    _write_user_palettes(data, path)
+    return name
+
+
+def delete_user_palette(name: str, path: Path | None = None) -> bool:
+    data = load_user_palettes(path)
+    if name not in data:
+        return False
+    del data[name]
+    _write_user_palettes(data, path)
+    return True
+
+
+def palette_names() -> list[str]:
+    """Every named palette: user palettes first, then presets."""
+    user = [n for n in load_user_palettes() if n not in PRESETS]
+    return user + list(PRESETS)
+
+
+# --------------------------------------------------------------------------
+# Variations (OKLCH): hue shift, saturation, lightness, day / night mood
+# --------------------------------------------------------------------------
+
+MOODS = ("normal", "day", "night")
+ADJUST_DEFAULTS = {"hue": 0.0, "chroma": 1.0, "lightness": 0.0, "mode": "normal"}
+
+
+def normalize_adjust(adj: dict | None) -> dict:
+    return {**ADJUST_DEFAULTS, **(adj or {})}
+
+
+def is_identity_adjust(adj: dict | None) -> bool:
+    a = normalize_adjust(adj)
+    return (a["hue"] % 360.0 == 0.0 and a["chroma"] == 1.0 and a["lightness"] == 0.0
+            and a["mode"] == "normal")
+
+
+def adjust_palette(pal: Palette, adj: dict | None) -> Palette:
+    """Variation of a palette in OKLCH.
+
+    - hue: rotation of every hue, in degrees
+    - chroma: saturation factor (0 = grays, 1 = unchanged, 2 = twice as vivid)
+    - lightness: added to OKLab L (−0.3 = darker, +0.3 = lighter)
+    - mode: "day" squeezes lightness into a light range, "night" into a dark one,
+      keeping the order of the colors: the same image, in a light and a dark version.
+    The neutral setting returns the palette unchanged (old recipes stay identical).
+    """
+    a = normalize_adjust(adj)
+    if is_identity_adjust(a):
+        return pal
+    if a["mode"] not in MOODS:
+        raise ValueError(f"Ambiance inconnue : {a['mode']!r} (choix : {', '.join(MOODS)})")
+    lab = srgb_to_oklab(pal.colors)
+    l = lab[:, 0]
+    c = np.hypot(lab[:, 1], lab[:, 2]) * np.float32(max(float(a["chroma"]), 0.0))
+    h = np.rad2deg(np.arctan2(lab[:, 2], lab[:, 1])) + np.float32(a["hue"])
+    l = np.clip(l + np.float32(a["lightness"]), 0.0, 1.0)
+    if a["mode"] == "night":
+        l = 0.07 + 0.5 * l**1.15
+        c = c * 0.85
+    elif a["mode"] == "day":
+        l = 0.55 + 0.42 * l**0.85
+        c = c * 0.8
+    return Palette(pal.name, oklch_to_srgb(l, c, np.mod(h, 360.0)))
+
+
+def reorder_palette(pal: Palette, order: str, rng: np.random.Generator | None = None) -> Palette:
+    """order: "normal", "reversed" or "shuffled" (rng required)."""
+    if order == "normal":
+        return pal
+    if order == "reversed":
+        return pal.reversed()
+    if order == "shuffled":
+        rng = rng or np.random.default_rng()
+        return Palette(pal.name, pal.colors[rng.permutation(len(pal))])
+    raise ValueError(f"Ordre inconnu : {order!r} (choix : normal, reversed, shuffled)")
 
 
 # --------------------------------------------------------------------------
@@ -351,14 +478,14 @@ def resolve_palette(spec: str, rng: np.random.Generator) -> Palette:
     """Turn a user string into a Palette.
 
     Accepted forms:
-    - ``ocean`` (preset palette)
+    - ``ocean`` (preset palette, or a palette saved in user_palettes.json)
     - ``triadic`` (harmonious scheme, random base hue)
     - ``image:photo.jpg`` or ``image:photo.jpg:7`` (extract 7 colors)
-    - ``#112233,#445566,#aabbcc`` (explicit list of colors)
+    - ``#112233,#445566,#aabbcc`` (explicit list of colors; ``+`` also works as a separator)
     - ``random`` (preset or harmonious, at random)
     """
     spec = spec.strip()
-    if spec in PRESETS:
+    if spec in PRESETS or spec in load_user_palettes():
         return preset(spec)
     if spec in SCHEMES:
         return harmonious(spec, rng, n=int(rng.integers(4, 7)))
@@ -370,12 +497,12 @@ def resolve_palette(spec: str, rng: np.random.Generator) -> Palette:
             rest, n = head, int(tail)
         return from_image(rest, n, seed=int(rng.integers(2**31)))
     if spec.startswith("#") or "," in spec:
-        return Palette.from_hex("custom", [h for h in spec.split(",") if h.strip()])
+        return Palette.from_hex("custom", [h for h in re.split(r"[,+]", spec) if h.strip()])
     if spec == "random":
         if rng.random() < 0.5:
             return preset(str(rng.choice(list(PRESETS))))
         return harmonious(str(rng.choice(list(SCHEMES))), rng, n=int(rng.integers(4, 7)))
     raise ValueError(
-        f"Palette inconnue : {spec!r}. Choix : {', '.join(PRESETS)}, {', '.join(SCHEMES)}, "
+        f"Palette inconnue : {spec!r}. Choix : {', '.join(palette_names())}, {', '.join(SCHEMES)}, "
         "image:<chemin>, #hex,#hex,…, random"
     )

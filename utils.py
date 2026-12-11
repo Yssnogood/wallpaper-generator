@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 DEFAULT_SIZE = (1920, 1080)
-RECIPE_VERSION = 1
+RECIPE_VERSION = 2  # 2: optional "palette_adjust", per-layer palettes, dithering
 
 
 # --------------------------------------------------------------------------
@@ -201,17 +201,35 @@ def _slug(s: str) -> str:
 
 
 def build_filename(recipe: dict) -> str:
-    """Readable file name: style, palette, seed, size, plus a hash of the parameters.
+    """Readable file name: style, palette, seed, size, plus a hash of the settings.
 
-    Example: ``gradient-radial_ocean_s42_2560x1440_p3fa9c1``.
-    The 6-character hash tells apart two images with the same seed but
-    different parameters. The full details are in the matching JSON.
+    Example: ``gradient-radial_ocean_s42_2560x1440_p3fa9c1`` (``_day`` / ``_night``
+    is appended for those moods). The 6-character hash covers parameters,
+    palette colors, palette variations and post-processing: it tells apart two
+    images with the same seed but different settings. The full details are in
+    the matching JSON.
     """
+    # Lazy imports: both modules import utils
+    import palettes
+    import postfx
+
     w, h = recipe["size"]
-    blob = json.dumps(recipe["params"], sort_keys=True).encode()
-    phash = hashlib.sha1(blob).hexdigest()[:6]
+    # Hash the effective settings (defaults filled in, neutral ones dropped): the UI,
+    # which stores every setting, and the CLI, which stores only non-zero ones,
+    # give the same name to the same image.
+    adj = recipe.get("palette_adjust")
+    fx = recipe.get("postfx")
+    key = {
+        "params": recipe["params"],
+        "colors": recipe["palette"].get("colors"),
+        "adjust": None if palettes.is_identity_adjust(adj) else palettes.normalize_adjust(adj),
+        "postfx": postfx.normalize_cfg(fx) if postfx.is_active(fx) else None,
+    }
+    phash = hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:6]
     pal = recipe["palette"]["name"]
-    return f"{_slug(recipe['style'])}_{_slug(pal)}_s{recipe['seed']}_{w}x{h}_p{phash}"
+    mood = (recipe.get("palette_adjust") or {}).get("mode", "normal")
+    suffix = f"_{mood}" if mood in ("day", "night") else ""
+    return f"{_slug(recipe['style'])}_{_slug(pal)}_s{recipe['seed']}_{w}x{h}_p{phash}{suffix}"
 
 
 def save_output(img: np.ndarray, recipe: dict, out_dir: Path) -> Path:
